@@ -14,10 +14,11 @@ import { modelOptionLabel, useConfigStore, useEffectiveConfig, type AiConfig } f
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
 import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { requestEdit, requestGeneration } from "@/services/api/image";
+import { imageBillingParameters, requestEdit, requestGeneration } from "@/services/api/image";
 import { deleteStoredImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
+import { useGenerationAccess } from "@/hooks/use-generation-access";
 import type { ReferenceImage } from "@/types/image";
 
 type GeneratedImage = {
@@ -74,6 +75,7 @@ export default function ImagePage() {
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
+    const ensureGenerationAccess = useGenerationAccess();
     const addAsset = useAssetStore((state) => state.addAsset);
     const [prompt, setPrompt] = useState("");
     const [references, setReferences] = useState<ReferenceImage[]>([]);
@@ -95,6 +97,7 @@ export default function ImagePage() {
     const updateAgentTask = useWorkbenchAgentStore((state) => state.updateTask);
     const processedCommandRef = useRef(0);
     const agentTaskIdRef = useRef<string | undefined>(undefined);
+    const generationStartRef = useRef(false);
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim());
@@ -143,46 +146,53 @@ export default function ImagePage() {
     };
 
     const generate = async () => {
-        const agentTaskId = agentTaskIdRef.current;
-        agentTaskIdRef.current = undefined;
-        const text = prompt.trim();
-        if (!text) {
-            message.error("请输入生图提示词");
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "请输入生图提示词" });
-            return;
-        }
-        if (!isAiConfigReady(effectiveConfig, model)) {
-            message.warning("请先完成配置");
-            openConfigDialog(true);
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图配置不完整" });
-            return;
-        }
-
-        const snapshot = buildRequestSnapshot();
-        if (!snapshot) {
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图参数无效" });
-            return;
-        }
-
-        setElapsedMs(0);
-        setRunning(true);
-        if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
-        setPreviewLog(null);
-        setResults(Array.from({ length: generationCount }, () => ({ id: nanoid(), status: "pending" })));
-        const batchStartedAt = performance.now();
-        setStartedAt(batchStartedAt);
-
-        const tasks = Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot));
-
-        const result = await Promise.allSettled(tasks);
-        const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
-        const successCount = successImages.length;
-        const failCount = generationCount - successCount;
-        const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
-        const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? "生成失败" : undefined;
-        if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
-
+        if (generationStartRef.current) return;
+        generationStartRef.current = true;
         try {
+            const agentTaskId = agentTaskIdRef.current;
+            agentTaskIdRef.current = undefined;
+            const text = prompt.trim();
+            if (!text) {
+                message.error("请输入生图提示词");
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "请输入生图提示词" });
+                return;
+            }
+            if (!(await ensureGenerationAccess("image", model, { operation: references.length ? "edit" : "generate", count: generationCount, ...imageBillingParameters(effectiveConfig) }))) {
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "需要登录或账户额度不足" });
+                return;
+            }
+            if (!isAiConfigReady(effectiveConfig, model)) {
+                message.warning("请先完成配置");
+                openConfigDialog(true);
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图配置不完整" });
+                return;
+            }
+
+            const snapshot = buildRequestSnapshot();
+            if (!snapshot) {
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图参数无效" });
+                return;
+            }
+
+            setElapsedMs(0);
+            setRunning(true);
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
+            setPreviewLog(null);
+            setResults(Array.from({ length: generationCount }, () => ({ id: nanoid(), status: "pending" })));
+            const batchStartedAt = performance.now();
+            setStartedAt(batchStartedAt);
+
+            const tasks = Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot));
+
+            const result = await Promise.allSettled(tasks);
+            const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
+            const successCount = successImages.length;
+            const failCount = generationCount - successCount;
+            const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
+            const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? "生成失败" : undefined;
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
+
+            try {
             const logImages = await Promise.all(
                 successImages.map(async (image) => {
                     const stored = await uploadImage(image.dataUrl);
@@ -203,8 +213,11 @@ export default function ImagePage() {
                 }),
             );
             successCount ? message.success("图片已生成") : message.error(failed?.reason instanceof Error ? failed.reason.message : "生成失败");
+            } finally {
+                setRunning(false);
+            }
         } finally {
-            setRunning(false);
+            generationStartRef.current = false;
         }
     };
 
@@ -338,6 +351,7 @@ export default function ImagePage() {
     const retryResult = async (index: number) => {
         const snapshot = buildRequestSnapshot();
         if (!snapshot) return;
+        if (!(await ensureGenerationAccess("image", snapshot.config.model, { operation: snapshot.references.length ? "edit" : "generate", count: 1, ...imageBillingParameters(snapshot.config) }))) return;
         setPreviewLog(null);
         setResults((value) => updateResultAt(value, index, { status: "pending", error: undefined, image: undefined }));
         const retryStartedAt = performance.now();

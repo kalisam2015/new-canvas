@@ -4,9 +4,9 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
-import { requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
-import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
-import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
+import { imageBillingParameters, requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
+import { audioBillingParameters, requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
+import { requestVideoGeneration, storeGeneratedVideo, videoBillingParameters } from "@/services/api/video";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { uploadMediaFile } from "@/services/file-storage";
@@ -42,6 +42,7 @@ import { useAgentStore } from "@/stores/use-agent-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useAgentBridge } from "@/pages/canvas/hooks/use-agent-bridge";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
+import { useGenerationAccess } from "@/hooks/use-generation-access";
 import { buildNodeMentionReferences, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
@@ -188,6 +189,7 @@ function InfiniteCanvasPage() {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
+    const ensureGenerationAccess = useGenerationAccess();
     const addAsset = useAssetStore((state) => state.addAsset);
     const cleanupAssetImages = useAssetStore((state) => state.cleanupImages);
     const hydrated = useCanvasStore((state) => state.hydrated);
@@ -672,6 +674,7 @@ function InfiniteCanvasPage() {
         effectiveConfig,
         isAiConfigReady,
         openConfigDialog,
+        ensureGenerationAccess,
         theme,
         nodesRef,
         connectionsRef,
@@ -1713,6 +1716,7 @@ function InfiniteCanvasPage() {
                 openConfigDialog(true);
                 return;
             }
+            if (!(await ensureGenerationAccess("image", generationConfig.model, { operation: "edit", count: 1, ...imageBillingParameters(generationConfig) }))) return;
             const userPrompt = payload.prompt.trim();
             const prompt = `只修改蒙版透明区域，其他区域保持不变。${userPrompt}`;
             const childId = nanoid();
@@ -1752,7 +1756,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
     );
 
     const upscaleImageNode = useCallback(async (node: CanvasNodeData, params: CanvasImageUpscaleParams) => {
@@ -1788,6 +1792,7 @@ function InfiniteCanvasPage() {
                 openConfigDialog(true);
                 return;
             }
+            if (!(await ensureGenerationAccess("image", generationConfig.model, { operation: "edit", count: 1, ...imageBillingParameters(generationConfig) }))) return;
             const childId = nanoid();
             const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
             const title = buildAngleLabel(params);
@@ -1833,7 +1838,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, finishGenerationRequest, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, openConfigDialog, startGenerationRequest],
     );
 
     const handleFontSizeChange = useCallback((nodeId: string, fontSize: number) => {
@@ -1981,6 +1986,19 @@ function InfiniteCanvasPage() {
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
+            const hasImageReferences =
+                mode === "image" &&
+                (Boolean(sourceNode?.type === CanvasNodeType.Image && sourceNode.metadata?.content) ||
+                    connectionsRef.current.some((connection) => connection.toNodeId === nodeId && nodesRef.current.some((node) => node.id === connection.fromNodeId && node.type === CanvasNodeType.Image && node.metadata?.content)));
+            const accessMeta =
+                mode === "image"
+                    ? { operation: hasImageReferences ? ("edit" as const) : ("generate" as const), count: getGenerationCount(generationConfig.count), ...imageBillingParameters(generationConfig) }
+                    : mode === "video"
+                      ? videoBillingParameters(generationConfig)
+                      : mode === "audio"
+                        ? audioBillingParameters(generationConfig)
+                        : { inputChars: prompt.length };
+            if (!(await ensureGenerationAccess(mode, generationConfig.model, accessMeta))) return;
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
                 return;
@@ -2151,6 +2169,7 @@ function InfiniteCanvasPage() {
                     if (count > 1) startGenerationRequest(rootId, nodeId, nodeId, controller);
                     let hasSuccess = false;
                     let hasFailure = false;
+                    let firstFailureDetails = "";
                     await Promise.all(
                         targetIds.map(async (targetId) => {
                             try {
@@ -2190,6 +2209,7 @@ function InfiniteCanvasPage() {
                                 if (isGenerationCanceled(error)) return false;
                                 const errorDetails = error instanceof Error ? error.message : "生成失败";
                                 hasFailure = true;
+                                if (!firstFailureDetails) firstFailureDetails = errorDetails;
                                 setNodes((prev) => prev.map((node) => (node.id === targetId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
                             } finally {
                                 finishGenerationRequest(targetId, controller);
@@ -2202,15 +2222,16 @@ function InfiniteCanvasPage() {
                         setNodes((prev) => prev.map((node) => (node.id === nodeId && isConfigNode && node.metadata?.status === NODE_STATUS_LOADING ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined } } : node)));
                         return;
                     }
-                    if (hasFailure) message.error(hasSuccess ? "部分图片生成失败" : "全部图片生成失败");
+                    const batchErrorDetails = firstFailureDetails || "图片生成失败";
+                    if (hasFailure) message.error(hasSuccess ? `部分图片生成失败：${batchErrorDetails}` : batchErrorDetails);
                     setNodes((prev) =>
                         prev.map((node) =>
                             node.id === nodeId && isConfigNode
-                                ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : "全部图片生成失败" } }
+                                ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : batchErrorDetails } }
                                 : node.id === nodeId && isEmptyImageNode
-                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : "全部图片生成失败" } }
+                                  ? { ...node, metadata: { ...node.metadata, status: hasSuccess ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: hasSuccess ? undefined : batchErrorDetails } }
                                   : node.id === rootId && !hasSuccess
-                                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails: "全部图片生成失败" } }
+                                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails: batchErrorDetails } }
                                     : node,
                         ),
                     );
@@ -2386,7 +2407,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -2430,6 +2451,17 @@ function InfiniteCanvasPage() {
                 return;
             }
             const retryImages = retryReferenceImages || [];
+
+            const retryCapability = node.type === CanvasNodeType.Text ? "text" : node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : "image";
+            const retryMeta =
+                retryCapability === "image"
+                    ? { operation: retryImages.length ? ("edit" as const) : ("generate" as const), count: 1, ...imageBillingParameters(generationConfig) }
+                    : retryCapability === "video"
+                      ? videoBillingParameters(generationConfig)
+                      : retryCapability === "audio"
+                        ? audioBillingParameters(generationConfig)
+                        : { inputChars: prompt.length };
+            if (!(await ensureGenerationAccess(retryCapability, generationConfig.model, retryMeta))) return;
 
             setRunningNodeId(node.id);
             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));

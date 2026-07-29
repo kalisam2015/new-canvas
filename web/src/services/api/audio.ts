@@ -1,19 +1,25 @@
 import axios from "axios";
+import { nanoid } from "nanoid";
 
 import { audioMimeType, normalizeAudioFormatValue, normalizeAudioSpeedValue, normalizeAudioVoiceValue } from "@/lib/audio-generation";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
-import { buildApiUrl, resolveModelRequestConfig, resolveModelScript, type AiConfig } from "@/stores/use-config-store";
+import { modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig } from "@/stores/use-config-store";
 import { runModelPlugin } from "./model-plugin";
 
 type RequestOptions = { signal?: AbortSignal };
 
+export function audioBillingParameters(config: Pick<AiConfig, "audioFormat">) {
+    return { format: normalizeAudioFormatValue(config.audioFormat) };
+}
+
 function aiApiUrl(config: AiConfig, path: string) {
-    return buildApiUrl(config.baseUrl, path);
+    return `/api/generations/audio/proxy?path=${encodeURIComponent(path)}`;
 }
 
 function aiHeaders(config: AiConfig) {
     return {
-        Authorization: `Bearer ${config.apiKey}`,
+        "X-Platform-Model": modelOptionName(config.model),
+        "X-Idempotency-Key": nanoid(),
         "Content-Type": "application/json",
     };
 }
@@ -23,6 +29,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, o
     const model = requestConfig.model.trim();
     const format = normalizeAudioFormatValue(config.audioFormat);
     const script = resolveModelScript(config, config.model || config.audioModel);
+    if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (script) {
         if (!model) throw new Error("请先配置音频模型");
         if (!requestConfig.baseUrl.trim()) throw new Error("请先配置 Base URL");
@@ -85,8 +92,6 @@ export async function storeGeneratedAudio(blob: Blob, format = "mp3"): Promise<U
 
 function assertAudioConfig(config: AiConfig, model: string) {
     if (!model) throw new Error("请先配置音频模型");
-    if (!config.baseUrl.trim()) throw new Error("请先配置 Base URL");
-    if (!config.apiKey.trim()) throw new Error("请先配置 API Key");
     if (config.apiFormat === "gemini") throw new Error("Gemini 调用格式暂不支持音频生成，请使用 OpenAI 格式渠道");
 }
 

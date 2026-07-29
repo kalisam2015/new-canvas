@@ -7,3 +7,34 @@ services:
     ports:
       - "3000:3000"
     restart: unless-stopped
+    depends_on:
+      auth:
+        condition: service_started
+
+  auth:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://new_canvas:local-dev-password@postgres:5432/new_canvas?sslmode=disable
+      SESSION_COOKIE_SECURE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: new_canvas
+      POSTGRES_USER: new_canvas
+      POSTGRES_PASSWORD: local-dev-password
+    volumes:
+      - postgres_local_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres_local_data:

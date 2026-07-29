@@ -7,4 +7,8 @@ description: 当前项目后续值得处理的事项
 
 本文档用来记录当前项目后续比较值得处理的事项。
 
+- 在线支付后续：接入微信或支付宝时新增独立 `payment_orders` 与支付回调校验，保存商户订单号、第三方流水号、金额、支付状态和回调幂等键；支付成功后仅通过统一额度事务到账，不增加人工审核流程。
+- 渠道管理后续：生产环境强制配置稳定的 `CHANNEL_ENCRYPTION_KEY`；Canvas 只维护 OpenAI 与 Gemini 客户端协议，其他厂商适配由 New API 中转站负责。
+- 账户安全后续：邮件服务器完成后补充邮箱验证码、邮箱找回密码和已验证邮箱修改流程。当前注册邮箱仅校验格式与唯一性，不发送验证码。
+
 - 本地 Agent 接入后续：按[本地 Agent 接入规划](/docs/progress/local-agent-integration-plan)把 Claude Code CLI Adapter 升级为 Claude Agent SDK Adapter，并完善工具队列体验。

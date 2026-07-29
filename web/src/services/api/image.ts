@@ -1,6 +1,6 @@
 import axios from "axios";
 
-import { buildApiUrl, resolveModelRequestConfig, resolveModelScript, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
+import { buildApiUrl, modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { normalizePluginImages, runModelPlugin } from "./model-plugin";
 import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
@@ -68,7 +68,9 @@ type ResponseApiPayload = {
 type ResponseStreamState = { buffer: string; text: string; payload?: ResponseApiPayload; error?: string };
 
 type ImageApiResponse = {
-    data?: Array<Record<string, unknown>>;
+    data?: unknown;
+    images?: unknown;
+    result?: unknown;
     error?: { message?: string };
     code?: number;
     msg?: string;
@@ -230,25 +232,25 @@ function supportsGeminiImageSize(model: string) {
     return value.includes("gemini-3") || value.includes("3.1") || value.includes("3-pro");
 }
 
-function resolveImageDataUrl(item: Record<string, unknown>) {
-    if (typeof item.b64_json === "string" && item.b64_json) {
-        return `data:image/png;base64,${item.b64_json}`;
+function resolveImageDataUrls(value: unknown): string[] {
+    if (Array.isArray(value)) return value.flatMap(resolveImageDataUrls);
+    if (!value || typeof value !== "object") return [];
+    const item = value as Record<string, unknown>;
+    if (typeof item.b64_json === "string" && item.b64_json) return [`data:image/png;base64,${item.b64_json}`];
+    for (const key of ["url", "image_url", "imageUrl"]) {
+        if (typeof item[key] === "string" && item[key]) return [item[key]];
     }
-    if (typeof item.url === "string" && item.url) {
-        return item.url;
+    for (const key of ["data", "images", "result", "results", "output"]) {
+        if (key in item) return resolveImageDataUrls(item[key]);
     }
-    return null;
+    return [];
 }
 
 function parseImagePayload(payload: ImageApiResponse) {
     if (typeof payload.code === "number" && payload.code !== 0) {
         throw new Error(payload.msg || "请求失败");
     }
-    const images =
-        payload.data
-            ?.map(resolveImageDataUrl)
-            .filter((value): value is string => Boolean(value))
-            .map((dataUrl) => ({ id: nanoid(), dataUrl })) || [];
+    const images = resolveImageDataUrls(payload).map((dataUrl) => ({ id: nanoid(), dataUrl }));
 
     if (images.length === 0) {
         throw new Error("接口没有返回图片");
@@ -279,12 +281,14 @@ function withSystemPrompt(config: AiConfig, prompt: string) {
 }
 
 function aiApiUrl(config: AiConfig, path: string) {
-    return buildApiUrl(config.baseUrl, path);
+    const capability = path.startsWith("/images/") ? "image" : "text";
+    return `/api/generations/${capability}/proxy?path=${encodeURIComponent(path)}`;
 }
 
 function aiHeaders(config: AiConfig, contentType?: string) {
     return {
-        Authorization: `Bearer ${config.apiKey}`,
+        "X-Platform-Model": modelOptionName(config.model),
+        "X-Idempotency-Key": nanoid(),
         ...(contentType ? { "Content-Type": contentType } : {}),
     };
 }
@@ -307,9 +311,15 @@ function geminiApiUrl(config: Pick<AiConfig, "baseUrl" | "model">, action?: "gen
 
 function geminiHeaders(config: Pick<AiConfig, "apiKey">) {
     return {
-        "x-goog-api-key": config.apiKey,
+        "X-Platform-Model": modelOptionName((config as AiConfig).model),
+        "X-Idempotency-Key": nanoid(),
         "Content-Type": "application/json",
     };
+}
+
+function geminiProxyApiUrl(config: Pick<AiConfig, "baseUrl" | "model">, action: "generateContent" | "streamGenerateContent", capability: "image" | "text") {
+    const path = `/models/${encodeURIComponent(geminiModelName(config.model))}:${action}${action === "streamGenerateContent" ? "?alt=sse" : ""}`;
+    return `/api/generations/${capability}/proxy?path=${encodeURIComponent(path)}`;
 }
 
 function withSystemMessage<T extends ResponseInputMessage>(config: AiConfig, messages: T[]): ResponseInputMessage[] {
@@ -545,7 +555,7 @@ function toGeminiToolOptions(tools: ResponseFunctionTool[], toolChoice: ToolChoi
 }
 
 async function requestGeminiStreamingResponse(config: AiConfig, body: Record<string, unknown>, onDelta?: (text: string) => void, options?: RequestOptions): Promise<ToolResponseResult> {
-    const response = await fetch(`${geminiApiUrl(config, "streamGenerateContent")}?alt=sse`, {
+    const response = await fetch(geminiProxyApiUrl(config, "streamGenerateContent", "text"), {
         method: "POST",
         headers: geminiHeaders(config),
         body: JSON.stringify(body),
@@ -633,7 +643,7 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
         parts.push(toGeminiImagePart(await imageToDataUrl(image)));
     }
     const response = await axios.post<GeminiPayload>(
-        geminiApiUrl(config, "generateContent"),
+        geminiProxyApiUrl(config, "generateContent", "image"),
         {
             ...toGeminiBody(config, [{ role: "user", content: prompt }], { generationConfig: { responseModalities: ["TEXT", "IMAGE"], ...resolveGeminiImageConfig(config) } }),
             contents: [{ role: "user", parts }],
@@ -663,6 +673,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     const script = resolveModelScript(config, config.model || config.imageModel);
+    if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (script) {
         const quality = normalizeQuality(config.quality);
         const requestSize = resolveRequestSize(quality, config.size);
@@ -717,11 +728,17 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     }
 }
 
+export function imageBillingParameters(config: Pick<AiConfig, "quality" | "size">) {
+    const quality = normalizeQuality(config.quality);
+    return { quality, size: resolveRequestSize(quality, config.size) || undefined };
+}
+
 export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], mask?: ReferenceImage, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     const requestPrompt = buildImageReferencePromptText(prompt, references);
     const script = resolveModelScript(config, config.model || config.imageModel);
+    if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (script) {
         const quality = normalizeQuality(config.quality);
         const requestSize = resolveRequestSize(quality, config.size);
@@ -784,6 +801,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
     const script = resolveModelScript(config, config.model || config.textModel);
+    if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (script) {
         try {
             const answer = await runModelPlugin<string>({
@@ -820,23 +838,8 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
 
 export async function fetchImageModels(config: Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat">) {
     try {
-        if (config.apiFormat === "gemini") {
-            const response = await axios.get<GeminiPayload>(geminiApiUrl({ ...defaultGeminiConfig, ...config }), { headers: geminiHeaders({ ...defaultGeminiConfig, ...config }) });
-            validateGeminiPayload(response.data);
-            return (response.data.models || [])
-                .map((model) => model.name?.replace(/^models\//, ""))
-                .filter((id): id is string => Boolean(id))
-                .sort((a, b) => a.localeCompare(b));
-        }
-        const response = await axios.get<{ data?: Array<{ id?: string }>; error?: { message?: string } }>(buildApiUrl(config.baseUrl, "/models"), {
-            headers: {
-                Authorization: `Bearer ${config.apiKey}`,
-            },
-        });
-        return (response.data.data || [])
-            .map((model) => model.id)
-            .filter((id): id is string => Boolean(id))
-            .sort((a, b) => a.localeCompare(b));
+        const response = await axios.get<{ items?: string[] }>("/api/platform/models");
+        return response.data.items || [];
     } catch (error) {
         throw new Error(readAxiosError(error, "读取模型失败"));
     }

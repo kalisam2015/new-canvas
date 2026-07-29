@@ -6,8 +6,13 @@ import { App, ConfigProvider } from "antd";
 import zhCN from "antd/locale/zh_CN";
 
 import { ClientRootInit } from "@/components/layout/client-root-init";
+import { AuthDialog } from "@/components/layout/auth-dialog";
+import { AuthSessionInit } from "@/components/layout/auth-session-init";
+import { AccountDialog } from "@/components/layout/account-dialog";
+import { RechargeDialog } from "@/components/layout/recharge-dialog";
 import { getAntThemeConfig } from "@/lib/app-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { usePlatformModelStore } from "@/stores/use-platform-model-store";
 
 const queryClient = new QueryClient({
     defaultOptions: {
@@ -21,6 +26,7 @@ const queryClient = new QueryClient({
 
 export function AppProviders({ children }: { children: ReactNode }) {
     const theme = useThemeStore((state) => state.theme);
+    const loadPlatformModels = usePlatformModelStore((state) => state.load);
     const dark = theme === "dark";
 
     useEffect(() => {
@@ -28,12 +34,20 @@ export function AppProviders({ children }: { children: ReactNode }) {
         document.documentElement.style.colorScheme = theme;
     }, [dark, theme]);
 
+    useEffect(() => {
+        void loadPlatformModels();
+    }, [loadPlatformModels]);
+
     return (
         <ConfigProvider locale={zhCN} theme={getAntThemeConfig(dark)}>
             <ProConfigProvider dark={dark}>
                 <App>
                     <QueryClientProvider client={queryClient}>
+                        <AuthSessionInit />
                         <ClientRootInit>{children}</ClientRootInit>
+                        <AuthDialog />
+                        <AccountDialog />
+                        <RechargeDialog />
                     </QueryClientProvider>
                 </App>
             </ProConfigProvider>
