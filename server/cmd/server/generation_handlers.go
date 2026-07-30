@@ -178,6 +178,11 @@ func (a *app) proxyGeneration(c *gin.Context) {
 				fail(c, http.StatusBadGateway, "上游图片响应读取失败")
 				return
 			}
+			if upstreamError := generationResponseError(payload); upstreamError != "" {
+				a.refundGeneration(c, orderID, upstreamError)
+				fail(c, http.StatusBadGateway, upstreamError+"，额度已退还")
+				return
+			}
 			if generationResponseImageCount(payload) == 0 {
 				a.refundGeneration(c, orderID, "上游未返回图片结果")
 				fail(c, http.StatusBadGateway, "上游未返回图片结果，额度已退还")
@@ -401,6 +406,50 @@ func generationResponseImageCount(payload []byte) int {
 		return 0
 	}
 	return count(value)
+}
+
+func generationResponseError(payload []byte) string {
+	var value map[string]any
+	if json.Unmarshal(payload, &value) != nil {
+		return ""
+	}
+	message := func() string {
+		for _, key := range []string{"message", "msg"} {
+			if text, ok := value[key].(string); ok && strings.TrimSpace(text) != "" {
+				return strings.TrimSpace(text)
+			}
+		}
+		if problem, ok := value["error"].(map[string]any); ok {
+			for _, key := range []string{"message", "msg", "code"} {
+				if text, ok := problem[key].(string); ok && strings.TrimSpace(text) != "" {
+					return strings.TrimSpace(text)
+				}
+			}
+		}
+		if text, ok := value["error"].(string); ok && strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+		return "上游返回错误"
+	}
+	if success, ok := value["success"].(bool); ok && !success {
+		return message()
+	}
+	if code, ok := value["code"]; ok {
+		switch current := code.(type) {
+		case float64:
+			if current != 0 {
+				return message()
+			}
+		case string:
+			if strings.TrimSpace(current) != "" && strings.TrimSpace(current) != "0" {
+				return message()
+			}
+		}
+	}
+	if problem, ok := value["error"]; ok && problem != nil {
+		return message()
+	}
+	return ""
 }
 
 func allowedGenerationPath(capability, path string) bool {

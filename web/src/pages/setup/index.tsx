@@ -1,24 +1,19 @@
 import { useState } from "react";
 import { App, Button, Card, Form, Input } from "antd";
 import { ShieldCheck } from "lucide-react";
-import { useNavigate } from "react-router-dom";
 
 import { initializeSetup } from "@/services/api/account";
-import { useUserStore } from "@/stores/use-user-store";
 
 export default function SetupPage() {
     const { message } = App.useApp();
-    const navigate = useNavigate();
-    const setUser = useUserStore((state) => state.setUser);
     const [saving, setSaving] = useState(false);
 
     const submit = async (values: { username: string; password: string; confirmPassword: string }) => {
         setSaving(true);
         try {
-            const user = await initializeSetup({ ...values, displayName: "", email: "" });
-            setUser(user);
+            await initializeSetup({ ...values, displayName: "", email: "" });
             message.success("管理员账号已创建");
-            navigate("/", { replace: true });
+            window.location.replace("/");
         } catch (error) {
             message.error(error instanceof Error ? error.message : "初始化失败，请稍后重试");
         } finally {
