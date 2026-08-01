@@ -9,19 +9,23 @@ type PlatformModelStore = {
     load: (force?: boolean) => Promise<void>;
 };
 
+let latestRequest = 0;
+
 export const usePlatformModelStore = create<PlatformModelStore>()((set, get) => ({
     items: [],
     loading: false,
     loaded: false,
     load: async (force = false) => {
-        if (get().loading || (!force && get().loaded)) return;
+        if (!force && (get().loading || get().loaded)) return;
+        const request = ++latestRequest;
         set({ loading: true });
         try {
-            set({ items: await getPlatformModelOptions(), loaded: true });
+            const items = await getPlatformModelOptions();
+            if (request === latestRequest) set({ items, loaded: true });
         } catch {
-            set({ items: [], loaded: false });
+            if (request === latestRequest) set({ items: [], loaded: false });
         } finally {
-            set({ loading: false });
+            if (request === latestRequest) set({ loading: false });
         }
     },
 }));

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -29,7 +30,7 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		return
 	}
 	capability := c.Param("capability")
-	if capability != "image" && capability != "video" && capability != "audio" && capability != "text" {
+	if capability != "image" && capability != "video" && capability != "video-analysis" && capability != "audio" && capability != "transcription" && capability != "text" {
 		fail(c, http.StatusNotFound, "不支持的生成能力")
 		return
 	}
@@ -48,10 +49,20 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		return
 	}
 	model := normalizeModelName(c.GetHeader("X-Platform-Model"))
-	meta := generationRequestInfo(body, c.GetHeader("Content-Type"))
+	protocol := strings.TrimSpace(strings.ToLower(c.GetHeader("X-Platform-Protocol")))
+	meta, err := generationRequestInfo(body, c.GetHeader("Content-Type"))
+	if err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	meta.Operation = generationOperation(capability, path)
-	if capability == "video" && meta.Duration < 0 {
-		meta.Duration = 15
+	if capability == "video" && c.Request.Method == http.MethodPost {
+		if meta.Duration == -1 {
+			meta.Duration = 15
+		} else if meta.Duration < 1 {
+			fail(c, http.StatusBadRequest, "视频时长必须是正整数或 -1（自动时长）")
+			return
+		}
 	}
 	if c.Request.Method == http.MethodPost {
 		bodyModel := normalizeModelName(meta.Model)
@@ -86,7 +97,7 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		}
 		channels = []platformChannel{channel}
 	} else {
-		channels = a.findPlatformChannels(c, model, capability)
+		channels = a.findPlatformChannels(c, model, capability, protocol)
 		if len(channels) == 0 {
 			failCode(c, http.StatusForbidden, "MODEL_UNAVAILABLE", "该模型未在平台渠道中启用")
 			return
@@ -183,9 +194,22 @@ func (a *app) proxyGeneration(c *gin.Context) {
 				fail(c, http.StatusBadGateway, upstreamError+"，额度已退还")
 				return
 			}
-			if generationResponseImageCount(payload) == 0 {
+			actualCount := generationResponseImageCount(payload)
+			if actualCount == 0 {
 				a.refundGeneration(c, orderID, "上游未返回图片结果")
 				fail(c, http.StatusBadGateway, "上游未返回图片结果，额度已退还")
+				return
+			}
+			if actualCount > int(meta.Count) {
+				actualCount = int(meta.Count)
+			}
+			if err := a.reconcileGenerationCount(c, orderID, int64(actualCount)); err != nil {
+				if errors.Is(err, errInsufficientCredit) {
+					failCode(c, http.StatusPaymentRequired, "INSUFFICIENT_CREDIT", "实际生成数量超出预扣且余额不足，原预扣已退还")
+					return
+				}
+				a.refundGeneration(c, orderID, "图片实际数量结算失败")
+				fail(c, http.StatusInternalServerError, "图片实际数量结算失败，额度已退还")
 				return
 			}
 			if !a.completeGeneration(c, orderID, usedChannel.ID) {
@@ -198,8 +222,30 @@ func (a *app) proxyGeneration(c *gin.Context) {
 			c.Data(response.StatusCode, response.Header.Get("Content-Type"), payload)
 			return
 		}
-		if !a.completeGeneration(c, orderID, usedChannel.ID) {
-			fail(c, http.StatusConflict, "生成订单已结束，结果未发放")
+		if c.Request.Method == http.MethodPost {
+			payload, readErr := io.ReadAll(io.LimitReader(response.Body, 52<<20))
+			if readErr != nil {
+				a.refundGeneration(c, orderID, "上游响应读取失败")
+				fail(c, http.StatusBadGateway, "上游响应读取失败，额度已退还")
+				return
+			}
+			contentType := response.Header.Get("Content-Type")
+			if upstreamError := generationResponseBusinessError(payload, contentType); upstreamError != "" {
+				a.refundGeneration(c, orderID, upstreamError)
+				fail(c, http.StatusBadGateway, upstreamError+"，额度已退还")
+				return
+			}
+			if !generationResponseHasResult(capability, payload, contentType) {
+				a.refundGeneration(c, orderID, "上游未返回有效生成结果")
+				fail(c, http.StatusBadGateway, "上游未返回有效生成结果，额度已退还")
+				return
+			}
+			if !a.completeGeneration(c, orderID, usedChannel.ID) {
+				a.refundGeneration(c, orderID, "生成订单完成失败")
+				fail(c, http.StatusConflict, "生成订单完成失败，额度已退还")
+				return
+			}
+			c.Data(response.StatusCode, contentType, payload)
 			return
 		}
 	}
@@ -218,10 +264,26 @@ func (a *app) proxyGeneration(c *gin.Context) {
 			return
 		}
 		status := generationResponseStatus(payload)
-		if strings.HasSuffix(strings.Split(path, "?")[0], "/content") || status == "completed" || status == "succeeded" {
-			if !a.completeSubmittedGeneration(c, trackedOrderID) {
-				fail(c, http.StatusConflict, "生成订单已结束，结果未发放")
+		isContentRequest := strings.HasSuffix(strings.Split(path, "?")[0], "/content")
+		if isContentRequest {
+			if len(payload) == 0 || generationResponseBusinessError(payload, response.Header.Get("Content-Type")) != "" {
+				fail(c, http.StatusBadGateway, "上游未返回视频内容")
 				return
+			}
+			if !a.completeSubmittedGeneration(c, trackedOrderID) {
+				var currentStatus string
+				if err := a.db.QueryRow(c, "SELECT status FROM generation_orders WHERE id=$1", trackedOrderID).Scan(&currentStatus); err != nil || currentStatus != "completed" {
+					fail(c, http.StatusConflict, "生成订单已结束，结果未发放")
+					return
+				}
+			}
+		} else if (status == "completed" || status == "succeeded") && generationResponseHasVideoURL(payload) {
+			if !a.completeSubmittedGeneration(c, trackedOrderID) {
+				var currentStatus string
+				if err := a.db.QueryRow(c, "SELECT status FROM generation_orders WHERE id=$1", trackedOrderID).Scan(&currentStatus); err != nil || currentStatus != "completed" {
+					fail(c, http.StatusConflict, "生成订单已结束，结果未发放")
+					return
+				}
 			}
 		}
 		if status == "failed" || status == "cancelled" || status == "expired" {
@@ -231,12 +293,28 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		return
 	}
 	c.Status(response.StatusCode)
-	_, _ = io.Copy(c.Writer, response.Body)
+	written, copyErr := io.Copy(c.Writer, response.Body)
+	if orderID == "" {
+		return
+	}
+	if copyErr != nil || written == 0 {
+		a.refundGeneration(c, orderID, "上游响应传输失败")
+		return
+	}
+	if !a.completeGeneration(c, orderID, usedChannel.ID) {
+		a.refundGeneration(c, orderID, "生成订单完成失败")
+	}
 }
 
 func (a *app) generationOrderChannel(c *gin.Context, orderID, userID, capability, model, path string) (platformChannel, bool) {
 	var channelID, upstreamTaskID string
-	if err := a.db.QueryRow(c, "SELECT channel_id, upstream_task_id FROM generation_orders WHERE id = $1 AND user_id = $2 AND capability = $3 AND model = $4 AND status = 'submitted'", orderID, userID, capability, model).Scan(&channelID, &upstreamTaskID); err != nil {
+	isContentRequest := strings.HasSuffix(strings.Split(path, "?")[0], "/content")
+	statusCondition := "status = 'submitted'"
+	if isContentRequest || c.Request.Method == http.MethodGet {
+		statusCondition = "status IN ('submitted', 'completed')"
+	}
+	query := "SELECT channel_id, upstream_task_id FROM generation_orders WHERE id = $1 AND user_id = $2 AND capability = $3 AND model = $4 AND " + statusCondition
+	if err := a.db.QueryRow(c, query, orderID, userID, capability, model).Scan(&channelID, &upstreamTaskID); err != nil {
 		fail(c, http.StatusForbidden, "生成订单无效")
 		return platformChannel{}, false
 	}
@@ -286,6 +364,37 @@ func generationResponseTaskID(payload []byte) string {
 	return find(value)
 }
 
+func generationResponseHasVideoURL(payload []byte) bool {
+	var value any
+	if json.Unmarshal(payload, &value) != nil {
+		return false
+	}
+	var find func(any) bool
+	find = func(item any) bool {
+		switch current := item.(type) {
+		case map[string]any:
+			for _, key := range []string{"video_url", "result_url", "download_url", "url"} {
+				if value, ok := current[key].(string); ok && strings.TrimSpace(value) != "" {
+					return true
+				}
+			}
+			for _, key := range []string{"data", "result", "content", "metadata", "output"} {
+				if child, ok := current[key]; ok && find(child) {
+					return true
+				}
+			}
+		case []any:
+			for _, child := range current {
+				if find(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return find(value)
+}
+
 func generationPathTaskID(path string) string {
 	parsed, err := url.ParseRequestURI(path)
 	if err != nil {
@@ -303,6 +412,9 @@ func generationPathTaskID(path string) string {
 }
 
 func forwardGenerationRequest(c *gin.Context, channel platformChannel, path string, body []byte) (*http.Response, error) {
+	if channel.Protocol == "ark" || channel.Protocol == "seedance" {
+		path = seedanceGenerationPath(path)
+	}
 	upstream, err := url.Parse(strings.TrimRight(channel.BaseURL, "/") + path)
 	if err != nil {
 		return nil, err
@@ -323,6 +435,14 @@ func forwardGenerationRequest(c *gin.Context, channel platformChannel, path stri
 		req.Header.Set("Authorization", "Bearer "+channel.APIKey)
 	}
 	return generationHTTPClient.Do(req)
+}
+
+func seedanceGenerationPath(path string) string {
+	parsed, err := url.ParseRequestURI(path)
+	if err != nil || !strings.HasPrefix(parsed.Path, "/videos") {
+		return path
+	}
+	return "/contents/generations/tasks" + strings.TrimPrefix(parsed.Path, "/videos")
 }
 
 func retryableChannelStatus(status int) bool {
@@ -452,6 +572,76 @@ func generationResponseError(payload []byte) string {
 	return ""
 }
 
+func generationResponseBusinessError(payload []byte, contentType string) string {
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		for _, line := range strings.Split(string(payload), "\n") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if line == "" || line == "[DONE]" {
+				continue
+			}
+			if message := generationResponseError([]byte(line)); message != "" {
+				return message
+			}
+		}
+		return ""
+	}
+	return generationResponseError(payload)
+}
+
+func generationResponseHasResult(capability string, payload []byte, contentType string) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		for _, line := range strings.Split(string(payload), "\n") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if line == "" || line == "[DONE]" {
+				continue
+			}
+			var value any
+			if json.Unmarshal([]byte(line), &value) == nil && generationResponseHasStructuredResult(value) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(contentType), "audio/") || strings.Contains(strings.ToLower(contentType), "octet-stream") {
+		return true
+	}
+	var value any
+	if json.Unmarshal(payload, &value) != nil {
+		return false
+	}
+	return generationResponseHasStructuredResultForCapability(capability, value)
+}
+
+func generationResponseHasStructuredResultForCapability(capability string, value any) bool {
+	if capability == "audio" {
+		return generationResponseHasStructuredResult(value)
+	}
+	return generationResponseHasStructuredResult(value)
+}
+
+func generationResponseHasStructuredResult(value any) bool {
+	switch current := value.(type) {
+	case string:
+		return strings.TrimSpace(current) != ""
+	case []any:
+		for _, item := range current {
+			if generationResponseHasStructuredResult(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, key := range []string{"output_text", "text", "content", "delta", "message", "parts", "inlineData", "inline_data", "audio", "b64_json", "tool_calls", "function_call", "choices", "output", "candidates", "data", "result", "results", "response"} {
+			if child, ok := current[key]; ok && generationResponseHasStructuredResult(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func allowedGenerationPath(capability, path string) bool {
 	parsed, err := url.ParseRequestURI(path)
 	if err != nil || parsed.Path == "" || !strings.HasPrefix(parsed.Path, "/") || strings.Contains(parsed.Path, "..") {
@@ -465,6 +655,8 @@ func allowedGenerationPath(capability, path string) bool {
 		return path == "/images/generations" || path == "/images/edits" || geminiGenerate
 	case "text":
 		return path == "/responses" || path == "/chat/completions" || geminiGenerate || geminiStream
+	case "video-analysis":
+		return path == "/responses" || path == "/chat/completions"
 	case "video":
 		return strings.HasPrefix(path, "/videos")
 	case "audio":
@@ -490,6 +682,9 @@ func normalizeModelName(value string) string {
 
 func generationOperation(capability, path string) string {
 	parsed, _ := url.ParseRequestURI(path)
+	if capability == "video-analysis" {
+		return "analyze"
+	}
 	if capability == "image" && parsed.Path == "/images/edits" {
 		return "edit"
 	}
@@ -517,15 +712,19 @@ func generationPathModel(path string) string {
 	return normalizeModelName(decoded)
 }
 
-func generationRequestInfo(body []byte, contentType string) generationRequestMeta {
+func generationRequestInfo(body []byte, contentType string) (generationRequestMeta, error) {
 	meta := generationRequestMeta{Count: 1}
 	if strings.HasPrefix(contentType, "application/json") {
 		var value map[string]any
 		if json.Unmarshal(body, &value) != nil {
-			return meta
+			return meta, errors.New("请求 JSON 格式无效")
 		}
 		meta.Model, _ = value["model"].(string)
-		if n, ok := numericValue(value["n"]); ok && n >= 1 && n <= 15 {
+		if raw, exists := value["n"]; exists {
+			n, ok := numericValue(raw)
+			if !ok || n < 1 || n > 15 || n != math.Trunc(n) {
+				return meta, errors.New("生成数量必须是 1-15 的整数")
+			}
 			meta.Count = int64(n)
 		}
 		meta.Size, _ = value["size"].(string)
@@ -572,11 +771,11 @@ func generationRequestInfo(body []byte, contentType string) generationRequestMet
 			}
 		}
 		meta.InputChars = requestTextLength(value)
-		return meta
+		return meta, nil
 	}
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
-		return meta
+		return meta, nil
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 	for {
@@ -585,7 +784,7 @@ func generationRequestInfo(body []byte, contentType string) generationRequestMet
 			break
 		}
 		if err != nil {
-			return meta
+			return meta, errors.New("multipart 请求格式无效")
 		}
 		value, _ := io.ReadAll(io.LimitReader(part, 4096))
 		field := part.FormName()
@@ -594,9 +793,11 @@ func generationRequestInfo(body []byte, contentType string) generationRequestMet
 		case "model":
 			meta.Model = text
 		case "n":
-			if n, err := strconv.ParseInt(text, 10, 64); err == nil && n >= 1 && n <= 15 {
-				meta.Count = n
+			n, err := strconv.ParseInt(text, 10, 64)
+			if err != nil || n < 1 || n > 15 {
+				return meta, errors.New("生成数量必须是 1-15 的整数")
 			}
+			meta.Count = n
 		case "size":
 			meta.Size = text
 		case "quality":
@@ -619,7 +820,7 @@ func generationRequestInfo(body []byte, contentType string) generationRequestMet
 			meta.InputChars += int64(utf8.RuneCountInString(text))
 		}
 	}
-	return meta
+	return meta, nil
 }
 
 func numericValue(value any) (float64, bool) {
@@ -708,12 +909,12 @@ func (a *app) reserveGeneration(c *gin.Context, found user, capability string, c
 		return "", err
 	}
 	requestMeta, _ := json.Marshal(meta)
-	pricingSnapshot, _ := json.Marshal(gin.H{"ruleId": rule.ID, "priority": rule.Priority, "billingMode": rule.BillingMode, "baseCredits": rule.Credits, "unitCredits": rule.UnitCredits, "conditions": rule.Conditions, "matchedTier": rule.MatchedTier, "totalCredits": total, "balanceAfter": balance})
+	pricingSnapshot, _ := json.Marshal(gin.H{"ruleId": rule.ID, "operation": rule.Operation, "priority": rule.Priority, "billingMode": rule.BillingMode, "baseCredits": displayCredit(rule.Credits), "unitCredits": displayCredit(rule.UnitCredits), "conditions": displayPricingConditions(rule.Conditions), "matchedTier": rule.MatchedTier, "totalCredits": displayCredit(total), "balanceAfter": displayCredit(balance)})
 	if _, err := tx.Exec(c, "INSERT INTO generation_orders (id, user_id, capability, model, channel_id, channel_name, channel_type, channel_protocol, channel_base_url, credits, status, idempotency_key, pricing_rule_id, request_meta, pricing_snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'reserved',$11,$12,$13,$14)", orderID, found.ID, capability, model, channel.ID, channel.Name, channel.Type, channel.Protocol, channel.BaseURL, total, idempotencyKey, rule.ID, requestMeta, pricingSnapshot); err != nil {
 		fail(c, http.StatusInternalServerError, "生成订单创建失败")
 		return "", err
 	}
-	if err := writeGenerationEvent(c, tx, orderID, "reserved", "reserved", channel.ID, gin.H{"channelName": channel.Name, "pricingRuleId": rule.ID, "credits": total}); err != nil {
+	if err := writeGenerationEvent(c, tx, orderID, "reserved", "reserved", channel.ID, gin.H{"channelName": channel.Name, "pricingRuleId": rule.ID, "credits": displayCredit(total)}); err != nil {
 		fail(c, http.StatusInternalServerError, "生成订单事件创建失败")
 		return "", errors.New("generation event creation failed")
 	}
@@ -774,30 +975,175 @@ func (a *app) completeGeneration(ctx context.Context, orderID, channelID string)
 func (a *app) completeSubmittedGeneration(ctx context.Context, orderID string) bool {
 	return a.transitionGenerationOrder(ctx, orderID, "submitted", "completed", "completed", "", nil)
 }
-func (a *app) refundGeneration(ctx context.Context, orderID, reason string) {
+
+func (a *app) reconcileGenerationDuration(ctx context.Context, orderID string, duration int64) error {
+	if duration < 1 {
+		return errors.New("invalid generation duration")
+	}
 	tx, err := a.db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return
+		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var userID, status string
 	var credits int64
-	if tx.QueryRow(ctx, "SELECT user_id, credits, status FROM generation_orders WHERE id = $1 FOR UPDATE", orderID).Scan(&userID, &credits, &status) != nil {
+	var requestMetaRaw, pricingSnapshotRaw []byte
+	if err := tx.QueryRow(ctx, "SELECT user_id, credits, status, request_meta, pricing_snapshot FROM generation_orders WHERE id=$1 FOR UPDATE", orderID).Scan(&userID, &credits, &status, &requestMetaRaw, &pricingSnapshotRaw); err != nil {
+		return err
+	}
+	if status != "processing" {
+		return errors.New("generation order is not processing")
+	}
+	requestMeta := map[string]any{}
+	pricingSnapshot := map[string]any{}
+	if json.Unmarshal(requestMetaRaw, &requestMeta) != nil || json.Unmarshal(pricingSnapshotRaw, &pricingSnapshot) != nil {
+		return errors.New("generation pricing snapshot is invalid")
+	}
+	baseValue, baseOK := numericValue(pricingSnapshot["baseCredits"])
+	unitValue, unitOK := numericValue(pricingSnapshot["unitCredits"])
+	baseCredits, baseValid := parseCredit(baseValue)
+	unitCredits, unitValid := parseCredit(unitValue)
+	if !baseOK || !unitOK || !baseValid || !unitValid || unitCredits < 1 {
+		return errors.New("generation pricing snapshot is invalid")
+	}
+	total := baseCredits + unitCredits*duration
+	delta := total - credits
+	var balance int64
+	if delta != 0 {
+		balance, err = adjustGenerationReservation(ctx, tx, orderID, userID, delta)
+		if errors.Is(err, errInsufficientCredit) {
+			if _, refundErr := applyCreditChange(ctx, tx, creditChange{UserID: userID, Amount: credits, Type: creditLedgerGenerationRefund, ReferenceID: orderID, SourceType: "generation_order", Remark: "实际媒体时长超出预扣且余额不足"}); refundErr != nil {
+				return refundErr
+			}
+			if _, updateErr := tx.Exec(ctx, "UPDATE generation_orders SET status='refunded', error_message=$1, updated_at=NOW() WHERE id=$2", "实际媒体时长超出预扣且余额不足", orderID); updateErr != nil {
+				return updateErr
+			}
+			if eventErr := writeGenerationEvent(ctx, tx, orderID, "refunded", "refunded", "", gin.H{"reason": "actual duration exceeds reserved credit"}); eventErr != nil {
+				return eventErr
+			}
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return commitErr
+			}
+			return errInsufficientCredit
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := tx.QueryRow(ctx, "SELECT balance FROM credit_accounts WHERE user_id=$1", userID).Scan(&balance); err != nil {
+		return err
+	}
+	requestMeta["duration"] = duration
+	pricingSnapshot["totalCredits"] = displayCredit(total)
+	pricingSnapshot["balanceAfter"] = displayCredit(balance)
+	requestMetaRaw, _ = json.Marshal(requestMeta)
+	pricingSnapshotRaw, _ = json.Marshal(pricingSnapshot)
+	if _, err := tx.Exec(ctx, "UPDATE generation_orders SET credits=$1, request_meta=$2, pricing_snapshot=$3, updated_at=NOW() WHERE id=$4", total, requestMetaRaw, pricingSnapshotRaw, orderID); err != nil {
+		return err
+	}
+	if err := writeGenerationEvent(ctx, tx, orderID, "pricing_reconciled", "processing", "", gin.H{"duration": duration, "credits": displayCredit(total)}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (a *app) reconcileGenerationCount(ctx context.Context, orderID string, count int64) error {
+	if count < 1 {
+		return errors.New("invalid generation count")
+	}
+	tx, err := a.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var userID, status string
+	var credits int64
+	var requestMetaRaw, pricingSnapshotRaw []byte
+	if err := tx.QueryRow(ctx, "SELECT user_id, credits, status, request_meta, pricing_snapshot FROM generation_orders WHERE id=$1 FOR UPDATE", orderID).Scan(&userID, &credits, &status, &requestMetaRaw, &pricingSnapshotRaw); err != nil {
+		return err
+	}
+	if status != "processing" {
+		return errors.New("generation order is not processing")
+	}
+	pricingSnapshot := map[string]any{}
+	if json.Unmarshal(pricingSnapshotRaw, &pricingSnapshot) != nil {
+		return errors.New("generation pricing snapshot is invalid")
+	}
+	unitValue, ok := numericValue(pricingSnapshot["unitCredits"])
+	unitCredits, valid := parseCredit(unitValue)
+	if !ok || !valid || unitCredits < 1 {
+		return errors.New("generation pricing snapshot is invalid")
+	}
+	total := unitCredits * count
+	delta := total - credits
+	var balance int64
+	if delta != 0 {
+		balance, err = adjustGenerationReservation(ctx, tx, orderID, userID, delta)
+		if errors.Is(err, errInsufficientCredit) {
+			if _, refundErr := applyCreditChange(ctx, tx, creditChange{UserID: userID, Amount: credits, Type: creditLedgerGenerationRefund, ReferenceID: orderID, SourceType: "generation_order", Remark: "实际生成数量超出预扣且余额不足"}); refundErr != nil {
+				return refundErr
+			}
+			if _, updateErr := tx.Exec(ctx, "UPDATE generation_orders SET status='refunded', error_message=$1, updated_at=NOW() WHERE id=$2", "实际生成数量超出预扣且余额不足", orderID); updateErr != nil {
+				return updateErr
+			}
+			if eventErr := writeGenerationEvent(ctx, tx, orderID, "refunded", "refunded", "", gin.H{"reason": "actual image count exceeds reserved credit"}); eventErr != nil {
+				return eventErr
+			}
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return commitErr
+			}
+			return errInsufficientCredit
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := tx.QueryRow(ctx, "SELECT balance FROM credit_accounts WHERE user_id=$1", userID).Scan(&balance); err != nil {
+		return err
+	}
+	requestMeta := map[string]any{}
+	if json.Unmarshal(requestMetaRaw, &requestMeta) != nil {
+		return errors.New("generation request metadata is invalid")
+	}
+	requestMeta["actualCount"] = count
+	pricingSnapshot["actualCount"] = count
+	pricingSnapshot["totalCredits"] = displayCredit(total)
+	pricingSnapshot["balanceAfter"] = displayCredit(balance)
+	requestMetaRaw, _ = json.Marshal(requestMeta)
+	pricingSnapshotRaw, _ = json.Marshal(pricingSnapshot)
+	if _, err := tx.Exec(ctx, "UPDATE generation_orders SET credits=$1, request_meta=$2, pricing_snapshot=$3, updated_at=NOW() WHERE id=$4", total, requestMetaRaw, pricingSnapshotRaw, orderID); err != nil {
+		return err
+	}
+	if err := writeGenerationEvent(ctx, tx, orderID, "pricing_reconciled", "processing", "", gin.H{"actualCount": count, "credits": displayCredit(total)}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (a *app) refundGeneration(ctx context.Context, orderID, reason string) {
+	refundCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	tx, err := a.db.BeginTx(refundCtx, pgx.TxOptions{})
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback(refundCtx) }()
+	var userID, status string
+	var credits int64
+	if tx.QueryRow(refundCtx, "SELECT user_id, credits, status FROM generation_orders WHERE id = $1 FOR UPDATE", orderID).Scan(&userID, &credits, &status) != nil {
 		return
 	}
 	if status != "reserved" && status != "processing" && status != "submitted" {
 		return
 	}
-	if _, err := applyCreditChange(ctx, tx, creditChange{UserID: userID, Amount: credits, Type: "generation_refund", ReferenceID: orderID, SourceType: "generation_order", Remark: reason}); err != nil {
+	if _, err := applyCreditChange(refundCtx, tx, creditChange{UserID: userID, Amount: credits, Type: "generation_refund", ReferenceID: orderID, SourceType: "generation_order", Remark: reason}); err != nil {
 		return
 	}
-	if _, err := tx.Exec(ctx, "UPDATE generation_orders SET status = 'refunded', error_message = $1, updated_at = NOW() WHERE id = $2", strings.TrimSpace(reason), orderID); err != nil {
+	if _, err := tx.Exec(refundCtx, "UPDATE generation_orders SET status = 'refunded', error_message = $1, updated_at = NOW() WHERE id = $2", strings.TrimSpace(reason), orderID); err != nil {
 		return
 	}
-	if writeGenerationEvent(ctx, tx, orderID, "refunded", "refunded", "", gin.H{"reason": strings.TrimSpace(reason)}) != nil {
+	if writeGenerationEvent(refundCtx, tx, orderID, "refunded", "refunded", "", gin.H{"reason": strings.TrimSpace(reason)}) != nil {
 		return
 	}
-	_ = tx.Commit(ctx)
+	_ = tx.Commit(refundCtx)
 }
 
 func (a *app) recoverExpiredGenerations(ctx context.Context) {

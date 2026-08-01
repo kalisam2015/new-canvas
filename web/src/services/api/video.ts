@@ -4,13 +4,12 @@ import { nanoid } from "nanoid";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
-import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
+import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, isSeedanceVideoModel, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedancePixelLabel, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig } from "@/stores/use-config-store";
-import { runModelPlugin } from "./model-plugin";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
-type VideoResponse = { id: string; status?: string; error?: { message?: string }; url?: string; result_url?: string; video_url?: string; content?: { video_url?: string; url?: string } | null };
+type VideoResponse = { id?: string; task_id?: string; status?: string; error?: { message?: string }; metadata?: { url?: string } | null; url?: string; result_url?: string; video_url?: string; content?: { video_url?: string; url?: string } | null };
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type SeedanceTask = {
     id: string;
@@ -25,7 +24,7 @@ type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: strin
 type RequestOptions = { signal?: AbortSignal };
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
-export type VideoGenerationTask = { id: string; provider: "openai" | "seedance" | "plugin"; model: string; orderId?: string };
+export type VideoGenerationTask = { id: string; provider: "openai" | "relay" | "seedance"; model: string; orderId?: string };
 export type VideoGenerationTaskState = { status: "pending" } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string };
 
 export function videoBillingParameters(config: Pick<AiConfig, "videoSeconds" | "vquality" | "size" | "videoGenerateAudio" | "model" | "videoModel" | "baseUrl">) {
@@ -38,9 +37,6 @@ export function videoBillingParameters(config: Pick<AiConfig, "videoSeconds" | "
     };
 }
 
-/** Results for scripted (plugin) video models, which run their own create+poll in one shot at task creation. */
-const pluginVideoResults = new Map<string, VideoGenerationResult>();
-
 function aiApiUrl(config: AiConfig, path: string) {
     return `/api/generations/video/proxy?path=${encodeURIComponent(path)}`;
 }
@@ -48,6 +44,7 @@ function aiApiUrl(config: AiConfig, path: string) {
 function aiHeaders(config: AiConfig, contentType?: string, orderId?: string) {
     return {
         "X-Platform-Model": modelOptionName(config.model),
+        "X-Platform-Protocol": config.apiFormat,
         "X-Idempotency-Key": nanoid(),
         ...(orderId ? { "X-Generation-Order-ID": orderId } : {}),
         ...(contentType ? { "Content-Type": contentType } : {}),
@@ -79,6 +76,10 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const script = resolveModelScript(config, selectedModel);
     if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     assertVideoConfig(requestConfig, requestConfig.model);
+    if (isRelaySeedanceVideoConfig(requestConfig, selectedModel)) {
+        if (references.length || videoReferences.length || audioReferences.length) throw new Error("New API 的 Seedance 视频接口暂不支持参考图片、视频或音频，请移除参考素材后重试");
+        return createRelaySeedanceTask(requestConfig, selectedModel, prompt, options);
+    }
     if (isSeedanceVideoConfig(requestConfig)) {
         return createSeedanceTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options);
     }
@@ -89,17 +90,14 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
 }
 
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
-    if (task.provider === "plugin") {
-        const result = pluginVideoResults.get(task.id);
-        return result ? { status: "completed", result } : { status: "failed", error: "插件视频任务已失效，请重新生成" };
-    }
     const requestConfig = resolveModelRequestConfig(config, task.model);
     assertVideoConfig(requestConfig, requestConfig.model);
+    if (task.provider === "relay") return pollRelaySeedanceTask(requestConfig, task, options);
     return task.provider === "seedance" ? pollSeedanceTask(requestConfig, task, options) : pollOpenAIVideoTask(requestConfig, task, options);
 }
 
 export async function cancelVideoGenerationTask(config: AiConfig, task: VideoGenerationTask) {
-    if (task.provider === "plugin" || !task.orderId) return;
+    if (!task.orderId) return;
     const requestConfig = resolveModelRequestConfig(config, task.model);
     const path = task.provider === "seedance" ? seedanceApiUrl(requestConfig, task.id) : aiApiUrl(requestConfig, `/videos/${encodeURIComponent(task.id)}`);
     try {
@@ -109,43 +107,34 @@ export async function cancelVideoGenerationTask(config: AiConfig, task: VideoGen
     }
 }
 
-async function createPluginVideoTask(config: AiConfig, model: string, script: string, prompt: string, references: ReferenceImage[], options?: RequestOptions): Promise<VideoGenerationTask> {
-    if (!config.baseUrl.trim()) throw new Error("请先配置 Base URL");
-    if (!config.apiKey.trim()) throw new Error("请先配置 API Key");
-    const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
-    const result = videoPluginResult(
-        await runModelPlugin({
-            capability: "video",
-            script,
-            config,
-            prompt,
-            images: refs,
-            params: {
-                seconds: normalizeVideoSeconds(config.videoSeconds),
-                size: normalizeVideoSize(config.size),
-                resolution: normalizeVideoResolution(config.vquality),
-                ratio: config.size,
-                generateAudio: boolConfig(config.videoGenerateAudio, true),
-                watermark: boolConfig(config.videoWatermark, false),
-            },
-            signal: options?.signal,
-        }),
-    );
-    const id = nanoid();
-    pluginVideoResults.set(id, result);
-    return { id, provider: "plugin", model };
+async function createRelaySeedanceTask(config: AiConfig, model: string, prompt: string, options?: RequestOptions): Promise<VideoGenerationTask> {
+    const { width, height } = relaySeedanceDimensions(config, model);
+    try {
+        const response = await axios.post<ApiVideoResponse>(
+            aiApiUrl(config, "/videos"),
+            { model: modelOptionName(model), prompt, duration: Number(normalizeSeedanceDuration(config.videoSeconds)), width, height, fps: 30, seed: Math.floor(Math.random() * 2147483647), n: 1, response_format: "url", user: "new-canvas" },
+            { headers: aiHeaders(config, "application/json"), signal: options?.signal },
+        );
+        const created = unwrapVideoResponse(response.data);
+        const id = created.task_id || created.id;
+        if (!id) throw new Error("视频接口没有返回任务 ID");
+        return { id, provider: "relay", model, orderId: response.headers["x-generation-order-id"] };
+    } catch (error) {
+        throw new Error(readAxiosError(error, "Seedance 中转任务创建失败"));
+    }
 }
 
-function videoPluginResult(result: unknown): VideoGenerationResult {
-    if (result instanceof Blob) return { blob: result };
-    if (typeof result === "string") return { url: result, mimeType: "video/mp4" };
-    if (result && typeof result === "object") {
-        const record = result as Record<string, unknown>;
-        if (record.blob instanceof Blob) return { blob: record.blob };
-        const url = [record.url, record.video_url, record.result_url].find((value) => typeof value === "string" && value) as string | undefined;
-        if (url) return { url, mimeType: "video/mp4" };
+async function pollRelaySeedanceTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
+    try {
+        const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(aiApiUrl(config, `/videos/${encodeURIComponent(task.id)}`), { headers: aiHeaders(config, undefined, task.orderId), signal: options?.signal })).data);
+        const url = videoResultUrl(video);
+        if (url) return { status: "completed", result: await videoResultFromUrl(url, options) };
+        if (video.status === "completed" || video.status === "succeeded") return { status: "failed", error: "Seedance 任务已完成，但没有返回视频地址" };
+        if (video.status === "failed" || video.status === "cancelled" || video.status === "expired") return { status: "failed", error: readApiErrorMessage(video.error?.message) || "Seedance 中转任务失败" };
+        return { status: "pending" };
+    } catch (error) {
+        throw new Error(readAxiosError(error, "Seedance 中转任务查询失败"));
     }
-    throw new Error("模型调用脚本没有返回视频");
 }
 
 export async function storeGeneratedVideo(result: VideoGenerationResult): Promise<UploadedFile> {
@@ -205,22 +194,14 @@ async function createSeedanceTask(config: AiConfig, model: string, prompt: strin
     assertSeedanceAudioReferences(audioReferences);
     const content = await buildSeedanceContent(config, prompt, references, videoReferences, audioReferences);
     if (!content.length) throw new Error("请输入视频提示词，或连接参考图片/视频/音频");
-    const size = normalizeVideoSize(config.size) || "1280x720";
-    const [width, height] = size.split("x").map((value) => Number(value) || 0);
     const payload = {
         model: modelOptionName(model),
-        prompt,
+        content,
+        ratio: normalizeSeedanceRatio(config.size),
+        resolution: normalizeSeedanceResolution(config.vquality),
         duration: normalizeSeedanceDuration(config.videoSeconds),
-        width,
-        height,
-        metadata: {
-            content,
-            ratio: normalizeSeedanceRatio(config.size),
-            resolution: normalizeSeedanceResolution(config.vquality, modelOptionName(model)),
-            duration: normalizeSeedanceDuration(config.videoSeconds),
-            generate_audio: boolConfig(config.videoGenerateAudio, true),
-            watermark: boolConfig(config.videoWatermark, false),
-        },
+        generate_audio: boolConfig(config.videoGenerateAudio, true),
+        watermark: boolConfig(config.videoWatermark, false),
     };
 
     try {
@@ -271,6 +252,16 @@ function assertSeedanceAudioReferences(audioReferences: ReferenceAudio[]) {
 
 function seedanceApiUrl(config: AiConfig, taskId?: string) {
     return aiApiUrl(config, `/videos${taskId ? `/${encodeURIComponent(taskId)}` : ""}`);
+}
+
+function isRelaySeedanceVideoConfig(config: AiConfig, model: string) {
+    return config.apiFormat === "openai" && isSeedanceVideoModel(modelOptionName(model));
+}
+
+function relaySeedanceDimensions(config: AiConfig, model: string) {
+    const size = seedancePixelLabel(normalizeSeedanceResolution(config.vquality), normalizeSeedanceRatio(config.size));
+    const match = size.match(/^(\d+)x(\d+)$/);
+    return match ? { width: Number(match[1]), height: Number(match[2]) } : { width: 1280, height: 720 };
 }
 
 async function buildSeedanceContent(config: AiConfig, prompt: string, references: ReferenceImage[], videoReferences: ReferenceVideo[], audioReferences: ReferenceAudio[]) {
@@ -369,7 +360,7 @@ function unwrapEnvelope<T>(payload: ApiEnvelope<T>, emptyMessage: string): T {
 }
 
 function videoResultUrl(payload: VideoResponse | SeedanceTask) {
-    return [payload.video_url, payload.result_url, payload.url, payload.content?.video_url, payload.content?.url].find((url) => typeof url === "string" && (isPublicMediaUrl(url) || /\.mp4(\?|#|$)/i.test(url)));
+    return [("metadata" in payload ? payload.metadata?.url : undefined), payload.video_url, payload.result_url, payload.url, payload.content?.video_url, payload.content?.url].find((url) => typeof url === "string" && (isPublicMediaUrl(url) || /\.mp4(\?|#|$)/i.test(url)));
 }
 
 function readApiErrorMessage(value: unknown): string {

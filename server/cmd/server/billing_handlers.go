@@ -24,7 +24,7 @@ func (a *app) billingSummary(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "额度读取失败")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"mode": "platform", "balance": balance})
+	c.JSON(http.StatusOK, gin.H{"mode": "platform", "balance": displayCredit(balance)})
 }
 
 func (a *app) listCreditLedger(c *gin.Context) {
@@ -89,7 +89,7 @@ func (a *app) listCreditLedger(c *gin.Context) {
 			fail(c, 500, "额度流水读取失败")
 			return
 		}
-		items = append(items, gin.H{"id": id, "amount": amount, "balanceAfter": balanceAfter, "type": kind, "remark": remark, "createdAt": createdAt, "referenceId": referenceID, "sourceType": sourceType, "capability": orderCapability, "model": orderModel, "orderStatus": generationStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "pricingRuleDeleted": pricingRuleDeleted})
+		items = append(items, gin.H{"id": id, "amount": displayCredit(amount), "balanceAfter": displayCredit(balanceAfter), "type": kind, "remark": remark, "createdAt": createdAt, "referenceId": referenceID, "sourceType": sourceType, "capability": orderCapability, "model": orderModel, "orderStatus": generationStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "pricingRuleDeleted": pricingRuleDeleted})
 	}
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "额度流水读取失败")
@@ -128,17 +128,23 @@ func (a *app) generationAccess(c *gin.Context) {
 	if request.Operation == "" {
 		request.Operation = "generate"
 	}
-	if request.Count < 1 || request.Count > 15 {
+	if request.Count == 0 {
 		request.Count = 1
+	} else if request.Count < 1 || request.Count > 15 {
+		fail(c, http.StatusBadRequest, "生成数量必须是 1-15 的整数")
+		return
 	}
-	if request.Capability == "video" && request.Duration < 0 {
+	if request.Capability == "video" && request.Duration == -1 {
 		request.Duration = 15
+	} else if request.Capability == "video" && request.Duration < 0 {
+		fail(c, http.StatusBadRequest, "视频时长必须是正整数或 -1（自动时长）")
+		return
 	}
 	if !validCapability(request.Capability) || request.Model == "" {
 		fail(c, http.StatusBadRequest, "生成能力或模型无效")
 		return
 	}
-	if _, exists := a.findPlatformChannel(c, request.Model, request.Capability); !exists {
+	if len(a.findPlatformChannels(c, request.Model, request.Capability, "")) == 0 {
 		c.JSON(http.StatusOK, gin.H{"allowed": false, "reason": "unavailable", "detail": "channel"})
 		return
 	}
@@ -160,5 +166,5 @@ func (a *app) generationAccess(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "额度读取失败")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"allowed": balance >= credits, "reason": map[bool]string{true: "", false: "insufficient"}[balance >= credits], "credits": credits, "balance": balance})
+	c.JSON(http.StatusOK, gin.H{"allowed": balance >= credits, "reason": map[bool]string{true: "", false: "insufficient"}[balance >= credits], "credits": displayCredit(credits), "balance": displayCredit(balance)})
 }

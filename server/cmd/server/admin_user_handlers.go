@@ -36,7 +36,7 @@ func (a *app) listAdminUsers(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "用户列表读取失败")
 			return
 		}
-		items = append(items, gin.H{"id": id, "username": username, "displayName": displayName, "email": email, "role": role, "status": userStatus, "balance": balance, "createdAt": createdAt, "lastLoginAt": lastLoginAt})
+		items = append(items, gin.H{"id": id, "username": username, "displayName": displayName, "email": email, "role": role, "status": userStatus, "balance": displayCredit(balance), "createdAt": createdAt, "lastLoginAt": lastLoginAt})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -51,7 +51,7 @@ func (a *app) updateAdminUser(c *gin.Context) {
 		Status      *string `json:"status"`
 		Role        *string `json:"role"`
 		Password    string  `json:"password"`
-		Balance     *int64  `json:"balance"`
+		Balance     *float64 `json:"balance"`
 		Remark      string  `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -75,7 +75,7 @@ func (a *app) updateAdminUser(c *gin.Context) {
 		fail(c, http.StatusNotFound, "用户不存在")
 		return
 	}
-	before := map[string]any{"displayName": displayName, "role": role, "status": status, "balance": balance}
+	before := map[string]any{"displayName": displayName, "role": role, "status": status, "balance": displayCredit(balance)}
 	if request.DisplayName != nil {
 		displayName = strings.TrimSpace(*request.DisplayName)
 		if displayName == "" || utf8.RuneCountInString(displayName) > 32 {
@@ -129,12 +129,13 @@ func (a *app) updateAdminUser(c *gin.Context) {
 		_, _ = tx.Exec(c, "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL", c.Param("id"))
 	}
 	if request.Balance != nil {
-		if *request.Balance < 0 || *request.Balance > 1_000_000_000 {
-			fail(c, http.StatusBadRequest, "额度需在 0-1000000000 点之间")
+		targetBalance, valid := parseCredit(*request.Balance)
+		if !valid || targetBalance < 0 || targetBalance > 10_000_000_000 {
+			fail(c, http.StatusBadRequest, "额度需在 0-1000000000 点之间，最多保留一位小数")
 			return
 		}
-		if *request.Balance != balance {
-			delta := *request.Balance - balance
+		if targetBalance != balance {
+			delta := targetBalance - balance
 			if strings.TrimSpace(request.Remark) == "" {
 				fail(c, http.StatusBadRequest, "调整额度时必须填写管理员备注")
 				return
@@ -147,9 +148,9 @@ func (a *app) updateAdminUser(c *gin.Context) {
 	}
 	afterBalance := balance
 	if request.Balance != nil {
-		afterBalance = *request.Balance
+		afterBalance, _ = parseCredit(*request.Balance)
 	}
-	if err := writeAdminAuditWithID(c, tx, auditID, admin.ID, "user.update", "user", c.Param("id"), map[string]any{"before": before, "after": map[string]any{"displayName": displayName, "role": role, "status": status, "balance": afterBalance}, "passwordReset": request.Password != "", "remark": strings.TrimSpace(request.Remark)}); err != nil {
+	if err := writeAdminAuditWithID(c, tx, auditID, admin.ID, "user.update", "user", c.Param("id"), map[string]any{"before": before, "after": map[string]any{"displayName": displayName, "role": role, "status": status, "balance": displayCredit(afterBalance)}, "passwordReset": request.Password != "", "remark": strings.TrimSpace(request.Remark)}); err != nil {
 		fail(c, http.StatusInternalServerError, "管理员操作日志创建失败")
 		return
 	}

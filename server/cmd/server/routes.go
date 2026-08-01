@@ -34,6 +34,7 @@ func (a *app) router() *gin.Engine {
 	generation.POST("/:capability/proxy", a.proxyGeneration)
 	generation.GET("/:capability/proxy", a.proxyGeneration)
 	generation.DELETE("/:capability/proxy", a.proxyGeneration)
+	router.POST("/api/media/transcriptions", a.transcribeMedia)
 	router.GET("/api/platform/models", a.platformModels)
 
 	admin := router.Group("/api/admin")

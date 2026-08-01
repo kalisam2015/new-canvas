@@ -3,12 +3,13 @@ import { Image as ImageIcon, LoaderCircle, MessageSquare, Music2, Play, Settings
 import { Button, Segmented } from "antd";
 
 import { ModelPicker } from "@/components/model-picker";
-import { defaultConfig, modelMatchesCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { defaultConfig, resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
+import { CanvasTextSettingsPopover } from "./canvas-text-settings-popover";
 import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
 
 type CanvasConfigNodePanelProps = {
@@ -95,7 +96,7 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                 </button>
             </div>
 
-            <div className={`mb-2 grid min-w-0 cursor-default items-center gap-2 ${mode === "image" || mode === "video" || mode === "audio" ? "grid-cols-[minmax(0,1fr)_148px]" : "grid-cols-1"}`} onMouseDown={(event) => event.stopPropagation()}>
+            <div className="mb-2 grid min-w-0 cursor-default grid-cols-[minmax(0,1fr)_148px] items-center gap-2" onMouseDown={(event) => event.stopPropagation()}>
                 <ModelPicker className="canvas-compact-control h-10" config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability={mode} onMissingConfig={() => openConfigDialog(true)} fullWidth />
                 {mode === "video" ? (
                     <CanvasVideoSettingsPopover config={config} placement="topRight" buttonClassName="canvas-compact-control !h-10 !w-full !justify-start !rounded-lg !px-2" onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))} />
@@ -103,8 +104,12 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                     <CanvasImageSettingsPopover config={config} placement="topRight" autoAdjustOverflow={false} buttonClassName="canvas-compact-control !h-10 !w-full !justify-start !rounded-lg !px-2" onConfigChange={(key, value) => onConfigChange(node.id, key === "count" ? { count: Number(value) || 1 } : { [key]: value })} />
                 ) : mode === "audio" ? (
                     <CanvasAudioSettingsPopover config={config} placement="topRight" buttonClassName="canvas-compact-control !h-10 !w-full !justify-start !rounded-lg !px-2" onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))} />
-                ) : null}
+                ) : (
+                    <CanvasTextSettingsPopover config={config} placement="topRight" buttonClassName="canvas-compact-control !h-10 !w-full !justify-start !rounded-lg !px-2" onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })} />
+                )}
             </div>
+
+            {mode === "video" && node.metadata?.storyboardId && (node.metadata.sourceStartMs !== undefined || node.metadata.narrationAlignmentStatus) ? <NarrationAlignmentSummary node={node} /> : null}
 
             <Button
                 type="primary"
@@ -133,6 +138,35 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
     );
 }
 
+function NarrationAlignmentSummary({ node }: { node: CanvasNodeData }) {
+    const metadata = node.metadata;
+    const sourceRange = formatRange(metadata?.sourceStartMs, metadata?.sourceEndMs);
+    const sourceNarration = formatRange(metadata?.sourceNarrationStartMs, metadata?.sourceNarrationEndMs);
+    const sourceTimingLabel = sourceNarration === "--" ? "未识别" : metadata?.sourceNarrationTimingSource === "deepgram" ? "Deepgram 校准" : "模型估算";
+    const narrationRange = formatRange(metadata?.narrationStartMs, metadata?.narrationEndMs);
+    const clipMs = metadata?.narrationStartMs !== undefined && metadata.narrationEndMs !== undefined ? metadata.narrationEndMs - metadata.narrationStartMs : metadata?.sourceStartMs !== undefined && metadata.sourceEndMs !== undefined ? metadata.sourceEndMs - metadata.sourceStartMs : undefined;
+    const status = metadata?.narrationAlignmentStatus === "matched" ? "已匹配" : metadata?.narrationAlignmentStatus === "failed" ? `匹配失败${metadata.narrationAlignmentError ? `：${metadata.narrationAlignmentError}` : ""}` : "等待生成旁白";
+    return (
+        <div className="mb-2 space-y-1 border-y py-2 text-[11px] leading-4 opacity-65">
+            <div>原片 {sourceRange} · 口播 {sourceNarration}（{sourceTimingLabel}）</div>
+            <div>新旁白 {narrationRange} · 剪辑 {clipMs === undefined ? "--" : `${(clipMs / 1000).toFixed(2)}s`} · 生成 {metadata?.seconds || "--"}s</div>
+            <div>{status}</div>
+        </div>
+    );
+}
+
+function formatRange(startMs: number | undefined, endMs: number | undefined) {
+    return startMs === undefined || endMs === undefined ? "--" : `${formatTimestamp(startMs)}-${formatTimestamp(endMs)}`;
+}
+
+function formatTimestamp(value: number) {
+    const total = Math.max(0, Math.round(value));
+    const minutes = Math.floor(total / 60000);
+    const seconds = Math.floor((total % 60000) / 1000);
+    const millis = total % 1000;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
 function InputChip({ label, value, style }: { label: string; value: string; style: CSSProperties }) {
     return (
         <div className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px]" style={style}>
@@ -143,17 +177,10 @@ function InputChip({ label, value, style }: { label: string; value: string; styl
 }
 
 function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mode: CanvasGenerationMode): AiConfig {
-    const defaultModel = mode === "image" ? globalConfig.imageModel : mode === "video" ? globalConfig.videoModel : mode === "audio" ? globalConfig.audioModel : globalConfig.textModel;
-    const fallbackModel = mode === "image" ? defaultConfig.imageModel : mode === "video" ? defaultConfig.videoModel : mode === "audio" ? defaultConfig.audioModel : defaultConfig.textModel;
-    const currentModel = node.metadata?.model;
-    const model = currentModel && modelMatchesCapability(globalConfig, currentModel, mode)
-        ? currentModel
-        : defaultModel && modelMatchesCapability(globalConfig, defaultModel, mode)
-            ? defaultModel
-            : fallbackModel;
     return {
         ...globalConfig,
-        model,
+        model: resolveModelForCapability(globalConfig, node.metadata?.model, mode),
+        reasoningEffort: node.metadata?.reasoningEffort || globalConfig.reasoningEffort || defaultConfig.reasoningEffort,
         quality: node.metadata?.quality || globalConfig.quality || defaultConfig.quality,
         size: node.metadata?.size || globalConfig.size || defaultConfig.size,
         background: node.metadata?.background ?? globalConfig.background ?? defaultConfig.background,

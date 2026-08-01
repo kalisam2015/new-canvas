@@ -18,12 +18,23 @@ export type PluginHttp = {
 
 export type PluginPollOptions = { intervalMs?: number; timeoutMs?: number };
 
+export type PluginVideoInput = {
+    blob: Blob;
+    name: string;
+    type: string;
+    size: number;
+    width?: number;
+    height?: number;
+    durationMs?: number;
+};
+
 export type RunPluginArgs = {
     capability: ModelCapability;
     script: string;
     config: AiConfig;
     prompt?: string;
     images?: string[];
+    videos?: PluginVideoInput[];
     messages?: unknown[];
     params?: Record<string, unknown>;
     signal?: AbortSignal;
@@ -106,7 +117,7 @@ function createPoll(signal?: AbortSignal) {
 /**
  * Run a user-authored model call script as an async function body with flat locals (see PLUGIN_VARIABLES):
  *   prompt / images / messages / params        —— 本次请求的输入
- *   model / baseUrl / apiKey / systemPrompt     —— 当前渠道信息
+ *   model / baseUrl / apiKey / systemPrompt / reasoningEffort     —— 当前渠道与文本设置
  *   http / request / poll / sleep / signal / onDelta    —— 调用辅助
  * The script must `return` the result; each caller normalizes it to its capability's shape.
  */
@@ -118,12 +129,14 @@ export async function runModelPlugin<T = unknown>(args: RunPluginArgs): Promise<
     const runner = new Function(
         "prompt",
         "images",
+        "videos",
         "messages",
         "params",
         "model",
         "baseUrl",
         "apiKey",
         "systemPrompt",
+        "reasoningEffort",
         "http",
         "request",
         "poll",
@@ -136,12 +149,14 @@ export async function runModelPlugin<T = unknown>(args: RunPluginArgs): Promise<
         return await runner(
             args.prompt || "",
             args.images || [],
+            args.videos || [],
             args.messages || [],
             args.params || {},
             config.model,
             config.baseUrl,
             config.apiKey,
             config.systemPrompt || "",
+            config.reasoningEffort,
             http,
             request,
             poll,
@@ -153,7 +168,9 @@ export async function runModelPlugin<T = unknown>(args: RunPluginArgs): Promise<
         if (error instanceof DOMException && error.name === "AbortError") throw error;
         if (axios.isCancel(error)) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`模型调用脚本执行失败：${message}`);
+        const responseData = axios.isAxiosError(error) ? error.response?.data : undefined;
+        const detail = responseData == null ? "" : typeof responseData === "string" ? responseData : JSON.stringify(responseData);
+        throw new Error(`模型调用脚本执行失败：${message}${detail ? `；接口响应：${detail.slice(0, 1000)}` : ""}`);
     }
 }
 
@@ -161,7 +178,8 @@ export type PluginVariable = { name: string; type: string; desc: string; capabil
 
 /** Documentation surface shown in the script editor. */
 export const PLUGIN_VARIABLES: PluginVariable[] = [
-    { name: "prompt", type: "string", desc: "用户输入的提示词（已拼接系统提示词）", capabilities: ["image", "video", "audio"] },
+    { name: "videos", type: "PluginVideoInput[]", desc: "视频理解输入，包含 blob、name、type、size 和媒体元信息", capabilities: ["video-analysis"] },
+    { name: "prompt", type: "string", desc: "用户输入的提示词（已拼接系统提示词）", capabilities: ["image", "video", "video-analysis", "audio"] },
     { name: "images", type: "string[]", desc: "参考图，dataURL 数组（改图 / 图生视频时有值）", capabilities: ["image", "video"] },
     { name: "messages", type: "{ role, content }[]", desc: "对话消息数组，含系统消息", capabilities: ["text"] },
     { name: "params", type: "object", desc: "生成参数：生图 {size,quality,count}、视频 {seconds,size,resolution,ratio,generateAudio,watermark}、音频 {voice,format,speed,instructions}" },
@@ -169,6 +187,7 @@ export const PLUGIN_VARIABLES: PluginVariable[] = [
     { name: "baseUrl", type: "string", desc: "渠道接口地址（原样，未拼 /v1）" },
     { name: "apiKey", type: "string", desc: "渠道 API Key，请求头里自己带上" },
     { name: "systemPrompt", type: "string", desc: "系统提示词原文" },
+    { name: "reasoningEffort", type: '"auto" | "low" | "medium" | "high" | "xhigh"', desc: "文本推理强度；auto 表示由脚本决定是否传递", capabilities: ["text"] },
     { name: "http", type: "object", desc: "便捷请求：http.post(path, body, {headers,params,responseType})、http.get(path, opts)、http.url(path)；默认带 Authorization: Bearer apiKey，可用 headers 覆盖；path 相对时按 baseUrl 拼 /v1" },
     { name: "request", type: "function", desc: "原始请求 request({ method, url, headers, params, data, responseType })，不加任何默认头，鉴权头自己写；url 相对时按 baseUrl 拼接（不加 /v1）" },
     { name: "poll", type: "function", desc: "轮询 poll(request, extract, {intervalMs,timeoutMs})，extract 返回真值即结束" },
@@ -182,9 +201,158 @@ export const PLUGIN_RETURNS: Record<ModelCapability, string> = {
     video: "脚本内部完成轮询，返回 { url } 或 { blob } 或视频 URL 字符串",
     audio: "返回 Blob，或 base64 / dataURL 字符串，或 { b64_json } / { data } / { url }",
     text: "用 onDelta(text) 推送流式，最终 return 完整文本字符串",
+    "video-analysis": "返回结构化视频分析对象或 JSON 字符串，至少包含 shots 数组",
 };
 
 export type PluginTemplate = { label: string; script: string };
+
+export const DOUBAO_VIDEO_ANALYSIS_SCRIPT = `// 豆包视频理解 Chat API：完整视频使用 video_url Base64 传入，通过 SSE 流式返回避免长请求断开。
+// 可用：videos[0].blob、videos[0].name、prompt、model、baseUrl、apiKey、signal
+if (!videos.length) throw new Error("缺少视频输入");
+if (videos[0].size > 48 * 1024 * 1024) throw new Error("豆包 Base64 视频输入需小于 48 MB，请改用 Files API 或视频 URL");
+const fileData = await new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result);
+  reader.onerror = () => reject(reader.error || new Error("视频读取失败"));
+  reader.readAsDataURL(videos[0].blob);
+});
+const response = await fetch(\`\${baseUrl}/v1/chat/completions\`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: \`Bearer \${apiKey}\` },
+  body: JSON.stringify({
+    model,
+    messages: [{
+      role: "user",
+      content: [
+        { type: "video_url", video_url: { url: fileData, fps: 0.3 } },
+        { type: "text", text: prompt },
+      ],
+    }],
+    max_tokens: 16384,
+    stream: true,
+  }),
+  signal,
+});
+if (!response.ok) {
+  const detail = (await response.text()).slice(0, 1000);
+  throw new Error(\`豆包请求失败 \${response.status}：\${detail || response.statusText}\`);
+}
+const readContent = (content) => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((item) => typeof item === "string" ? item : typeof item?.text === "string" ? item.text : item?.text?.value || "").join("");
+};
+if (!(response.headers.get("content-type") || "").includes("text/event-stream")) {
+  const data = await response.json();
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason === "length") throw new Error("豆包输出达到长度上限，JSON 未完整生成，请缩短视频后重试");
+  const text = readContent(choice?.message?.content);
+  if (!text) throw new Error(\`豆包 Chat API 未返回文本：\${JSON.stringify(data).slice(0, 1000)}\`);
+  return text;
+}
+if (!response.body) throw new Error("豆包流式响应缺少可读取内容");
+const reader = response.body.getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+let text = "";
+let finishReason = "";
+const consume = (line) => {
+  const value = line.trim();
+  if (!value.startsWith("data:")) return;
+  const payload = value.slice(5).trim();
+  if (!payload || payload === "[DONE]") return;
+  try {
+    const event = JSON.parse(payload);
+    const choice = event.choices?.[0];
+    if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
+    text += readContent(choice?.delta?.content ?? choice?.message?.content ?? choice?.text);
+  } catch {
+    // 忽略心跳或非 JSON SSE 事件。
+  }
+};
+for (;;) {
+  const chunk = await reader.read();
+  buffer += decoder.decode(chunk.value || new Uint8Array(), { stream: !chunk.done });
+  const lines = buffer.split(/\\r?\\n/);
+  buffer = lines.pop() || "";
+  lines.forEach(consume);
+  if (chunk.done) break;
+}
+consume(buffer);
+if (finishReason === "length") throw new Error("豆包输出达到长度上限，JSON 未完整生成，请缩短视频后重试");
+if (!text) throw new Error("豆包流式请求未返回文本");
+return text;`;
+
+export function defaultVideoAnalysisScriptForModel(modelName: string) {
+    return /doubao/i.test(modelName) ? DOUBAO_VIDEO_ANALYSIS_SCRIPT : "";
+}
+
+export const DOUBAO_AUDIO_SCRIPT = `// 豆包语音合成（HTTP 单向流式 v3）：https://openspeech.bytedance.com/api/v3/tts/unidirectional
+// 音色 ID（如 zh_female_vv_uranus_bigtts）填在“声音指令”里；voice/format 下拉框对豆包不生效，仅 params.instructions 生效。
+// 可用：prompt、params{instructions,format}、apiKey、signal
+const speaker = (params.instructions || "").trim();
+if (!speaker) throw new Error("请在“声音指令”里填写豆包音色 ID，例如 zh_female_vv_uranus_bigtts");
+const format = params.format === "wav" || params.format === "pcm" ? params.format : "mp3";
+const response = await fetch("https://openspeech.bytedance.com/api/v3/tts/unidirectional", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "X-Api-Key": apiKey,
+    "X-Api-Resource-Id": "seed-tts-2.0",
+  },
+  body: JSON.stringify({
+    req_params: {
+      text: prompt,
+      speaker,
+      audio_params: { format, sample_rate: 24000, enable_subtitle: true },
+    },
+  }),
+  signal,
+});
+if (!response.ok) {
+  const detail = (await response.text()).slice(0, 1000);
+  throw new Error(\`豆包语音合成请求失败 \${response.status}：\${detail || response.statusText}\`);
+}
+if (!response.body) throw new Error("豆包语音合成响应缺少可读取内容");
+const reader = response.body.getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+const chunks = [];
+const sentences = [];
+let done = false;
+let errorMessage = "";
+const consume = (line) => {
+  const value = line.trim();
+  if (!value) return;
+  let event;
+  try {
+    event = JSON.parse(value);
+  } catch {
+    return; // 忽略无法解析的行
+  }
+  if (event.sentence && typeof event.sentence === "object") sentences.push(event.sentence);
+  if (event.code === 20000000) { done = true; return; }
+  if (typeof event.code === "number" && event.code !== 0) { errorMessage = event.message || \`豆包语音合成失败（code \${event.code}）\`; return; }
+  if (typeof event.data === "string" && event.data) chunks.push(event.data);
+};
+for (;;) {
+  const chunk = await reader.read();
+  buffer += decoder.decode(chunk.value || new Uint8Array(), { stream: !chunk.done });
+  const lines = buffer.split(/\\r?\\n/);
+  buffer = lines.pop() || "";
+  lines.forEach(consume);
+  if (chunk.done) break;
+}
+consume(buffer);
+if (errorMessage) throw new Error(errorMessage);
+if (!chunks.length) throw new Error(done ? "豆包语音合成未返回音频数据" : "豆包语音合成响应被中断");
+const binary = atob(chunks.join(""));
+const bytes = new Uint8Array(binary.length);
+for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+return {
+  audio: new Blob([bytes], { type: format === "wav" ? "audio/wav" : format === "pcm" ? "audio/pcm" : "audio/mpeg" }),
+  timeline: { text: prompt, sentences },
+};`;
 
 export const PLUGIN_TEMPLATES: Record<ModelCapability, PluginTemplate[]> = {
     image: [
@@ -298,6 +466,10 @@ return await request({
 });`,
         },
         {
+            label: "豆包语音合成",
+            script: DOUBAO_AUDIO_SCRIPT,
+        },
+        {
             label: "Gemini 规范",
             script: `// Gemini TTS：generateContent + AUDIO 模态，返回 base64 PCM（音频数据在 inlineData.data）。
 // 可用：prompt、params{voice}、model、baseUrl、apiKey
@@ -321,12 +493,16 @@ return { data: audio.data };`,
     text: [
         {
             label: "OpenAI 规范",
-            script: `// 文本对话（OpenAI Responses 接口）。可用：messages([{role,content}])、systemPrompt、model
+            script: `// 文本对话（OpenAI Responses 接口）。可用：messages([{role,content}])、systemPrompt、model、reasoningEffort
 const data = await request({
   method: "post",
   url: \`\${baseUrl}/v1/responses\`,
   headers: { "Content-Type": "application/json", Authorization: \`Bearer \${apiKey}\` },
-  data: { model, input: messages },
+  data: {
+    model,
+    input: messages,
+    ...(reasoningEffort === "auto" ? {} : { reasoning: { effort: reasoningEffort } }),
+  },
 });
 const text = data.output_text
   || (data.output || []).flatMap((o) => o.content || []).map((c) => c.text || "").join("")
@@ -350,6 +526,12 @@ const data = await request({
 const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
 onDelta(text);
 return text;`,
+        },
+    ],
+    "video-analysis": [
+        {
+            label: "豆包 Chat API 视频输入",
+            script: DOUBAO_VIDEO_ANALYSIS_SCRIPT,
         },
     ],
 };

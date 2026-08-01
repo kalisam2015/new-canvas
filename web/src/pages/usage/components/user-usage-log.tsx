@@ -5,7 +5,7 @@ import { RefreshCw } from "lucide-react";
 import { getCreditLedger, getGenerationEvents, type CreditLedgerItem, type GenerationEvent, type GenerationOrderStatus } from "@/services/api/billing";
 import { GenerationTimeline, generationTraceItems } from "@/lib/generation-trace";
 
-const capabilityNames = { image: "生图", video: "视频", audio: "音频", text: "文本" };
+const capabilityNames = { image: "生图", video: "视频", "video-analysis": "视频理解", audio: "音频", transcription: "语音转写", text: "文本" };
 const typeNames = { recharge: "充值到账", admin_adjust: "管理员调额", generation_reserve: "生成预扣", generation_refund: "生成退款" };
 const typeColors = { recharge: "success", admin_adjust: "processing", generation_reserve: "error", generation_refund: "success" } as const;
 const statusNames: Record<GenerationOrderStatus, string> = { reserved: "预扣中", processing: "请求中", submitted: "执行中", completed: "已完成", failed: "失败", refunded: "已退款", cancelled: "已取消", expired: "已过期" };

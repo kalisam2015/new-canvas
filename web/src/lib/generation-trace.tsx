@@ -2,8 +2,8 @@ import { Tag, Timeline, type DescriptionsProps } from "antd";
 
 import type { CreditLedgerItem, GenerationEvent } from "@/services/api/billing";
 
-const capabilityNames = { image: "生图", video: "视频", audio: "音频", text: "文本" };
-const operationNames = { generate: "生成", edit: "编辑" };
+const capabilityNames = { image: "生图", video: "视频", "video-analysis": "视频理解", audio: "音频", transcription: "语音转写", text: "文本" };
+const operationNames = { generate: "生成", edit: "编辑", analyze: "视频分析", transcription: "语音转写" };
 const billingModeNames = { fixed: "固定价格", per_item: "按数量", per_second: "按秒", per_1k_chars: "每千字符", per_1k_tokens: "每千 Token" };
 const eventNames: Record<string, string> = { reserved: "额度预扣", processing: "已提交请求", submitted: "上游任务已创建", completed: "生成完成", refunded: "额度已退款", cancelled: "任务已取消", expired: "订单已过期", failed: "生成失败" };
 type TraceItem = Pick<CreditLedgerItem, "referenceId" | "capability" | "model" | "requestMeta" | "pricingSnapshot" | "pricingRuleDeleted" | "errorMessage">;
@@ -13,7 +13,7 @@ export function generationTraceItems(item: TraceItem): NonNullable<DescriptionsP
     const meta = item.requestMeta;
     const snapshot = item.pricingSnapshot;
     const capability = item.capability ? capabilityNames[item.capability] : "生成";
-    const request = [operationNames[meta.operation || "generate"], meta.count && `数量 ${meta.count}`, meta.size, meta.quality, meta.duration && `${meta.duration} 秒`, meta.resolution, meta.ratio, meta.generateAudio === true ? "含音频" : meta.generateAudio === false ? "不含音频" : "", meta.format].filter(Boolean).join(" / ");
+    const request = [operationNames[meta.operation || "generate"], meta.count && `请求 ${meta.count} 张`, meta.actualCount && `实际 ${meta.actualCount} 张`, meta.size, meta.quality, meta.duration && `${meta.duration} 秒`, meta.resolution, meta.ratio, meta.generateAudio === true ? "含音频" : meta.generateAudio === false ? "不含音频" : "", meta.format].filter(Boolean).join(" / ");
     const unit = snapshot.billingMode === "fixed" ? snapshot.baseCredits : snapshot.unitCredits;
     const price = snapshot.billingMode ? `${billingModeNames[snapshot.billingMode]}${unit !== undefined ? `，${unit} 点` : ""}` : "-";
     return [

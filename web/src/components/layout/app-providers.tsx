@@ -9,6 +9,7 @@ import { ClientRootInit } from "@/components/layout/client-root-init";
 import { AuthDialog } from "@/components/layout/auth-dialog";
 import { AuthSessionInit } from "@/components/layout/auth-session-init";
 import { AccountDialog } from "@/components/layout/account-dialog";
+import { AppConfigModal } from "@/components/layout/app-config-modal";
 import { RechargeDialog } from "@/components/layout/recharge-dialog";
 import { getAntThemeConfig } from "@/lib/app-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -48,6 +49,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
                         <AuthDialog />
                         <AccountDialog />
                         <RechargeDialog />
+                        <AppConfigModal />
                     </QueryClientProvider>
                 </App>
             </ProConfigProvider>

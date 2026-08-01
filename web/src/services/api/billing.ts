@@ -2,20 +2,22 @@ import { apiRequest } from "./client";
 
 export type BillingSummary = { mode: "platform"; balance: number };
 export type GenerationAccess = { allowed: boolean; reason: "" | "insufficient" | "unavailable"; detail?: "channel" | "pricing"; credits?: number; balance?: number };
-export type GenerationAccessMeta = { operation?: "generate" | "edit"; count?: number; size?: string; quality?: string; duration?: number; resolution?: string; ratio?: string; generateAudio?: boolean; format?: string; inputChars?: number };
-export type PricingSnapshot = { ruleId?: string; billingMode?: "fixed" | "per_item" | "per_second" | "per_1k_chars" | "per_1k_tokens"; baseCredits?: number; unitCredits?: number; totalCredits?: number; matchedTier?: { duration?: number; resolution?: string; credits?: number } | null; [key: string]: unknown };
-export type CreditLedgerItem = { id: string; amount: number; balanceAfter: number; type: "recharge" | "admin_adjust" | "generation_reserve" | "generation_refund"; remark: string; createdAt: string; referenceId: string; sourceType: string; capability: "" | "image" | "video" | "audio" | "text"; model: string; orderStatus: "" | GenerationOrderStatus; requestMeta: GenerationAccessMeta; pricingSnapshot: PricingSnapshot; errorMessage: string; pricingRuleDeleted: boolean };
-export type AdminCreditLedgerItem = CreditLedgerItem & { userId: string; username: string; displayName: string; referenceId: string; sourceType: string; auditLogId: string; capability: "" | "image" | "video" | "audio" | "text"; model: string; orderStatus: "" | AdminGenerationOrder["status"]; operatorId: string; operatorUsername: string; operatorDisplayName: string; requestMeta: GenerationAccessMeta; pricingSnapshot: PricingSnapshot; errorMessage: string };
+export type GenerationAccessMeta = { operation?: "generate" | "edit" | "analyze" | "transcription"; count?: number; actualCount?: number; size?: string; quality?: string; duration?: number; resolution?: string; ratio?: string; generateAudio?: boolean; format?: string; inputChars?: number };
+export type PricingSnapshot = { ruleId?: string; billingMode?: "fixed" | "per_item" | "per_second" | "per_1k_chars" | "per_1k_tokens"; baseCredits?: number; unitCredits?: number; totalCredits?: number; matchedTier?: { resolution?: string; credits?: number } | null; [key: string]: unknown };
+export type CreditLedgerItem = { id: string; amount: number; balanceAfter: number; type: "recharge" | "admin_adjust" | "generation_reserve" | "generation_refund"; remark: string; createdAt: string; referenceId: string; sourceType: string; capability: "" | "image" | "video" | "video-analysis" | "audio" | "transcription" | "text"; model: string; orderStatus: "" | GenerationOrderStatus; requestMeta: GenerationAccessMeta; pricingSnapshot: PricingSnapshot; errorMessage: string; pricingRuleDeleted: boolean };
+export type AdminCreditLedgerItem = CreditLedgerItem & { userId: string; username: string; displayName: string; referenceId: string; sourceType: string; auditLogId: string; capability: "" | "image" | "video" | "video-analysis" | "audio" | "transcription" | "text"; model: string; orderStatus: "" | AdminGenerationOrder["status"]; operatorId: string; operatorUsername: string; operatorDisplayName: string; requestMeta: GenerationAccessMeta; pricingSnapshot: PricingSnapshot; errorMessage: string };
 export type GenerationOrderStatus = "reserved" | "processing" | "submitted" | "completed" | "failed" | "refunded" | "cancelled" | "expired";
-export type GenerationOrder = { id: string; capability: "image" | "video" | "audio" | "text"; model: string; credits: number; status: GenerationOrderStatus; requestMeta: GenerationAccessMeta; pricingSnapshot: Record<string, unknown>; errorMessage: string; createdAt: string; updatedAt: string };
+export type GenerationOrder = { id: string; capability: "image" | "video" | "video-analysis" | "audio" | "transcription" | "text"; model: string; credits: number; status: GenerationOrderStatus; requestMeta: GenerationAccessMeta; pricingSnapshot: Record<string, unknown>; errorMessage: string; createdAt: string; updatedAt: string };
 export type AdminGenerationOrder = GenerationOrder & { userId: string; username: string; displayName: string };
 export type AdminAuditLog = { id: string; action: string; targetType: string; targetId: string; details: Record<string, unknown>; createdAt: string; adminId: string; username: string; displayName: string };
 export type GenerationEvent = { id: string; type: string; status: string; channelId: string; details: Record<string, unknown>; createdAt: string };
-export type PlatformModelOption = { name: string; protocol: "openai" | "gemini"; capabilities: Array<"image" | "video" | "audio" | "text"> };
-export type VideoPricingTier = { duration?: number; resolution?: string; credits: number };
+export type PlatformModelOption = { name: string; protocol: "openai" | "gemini" | "seedance" | "ark"; capabilities: Array<"image" | "video" | "audio" | "text" | "video-analysis" | "transcription"> };
+export type PlatformServiceOption = { name: string; capability: "transcription"; operation: "transcription"; configured: boolean };
+export type VideoPricingTier = { resolution: string; credits: number };
 export type PricingRule = {
     id: string;
-    capability: "image" | "video" | "audio" | "text";
+    ruleNumber: number;
+    capability: "image" | "video" | "video-analysis" | "audio" | "transcription" | "text";
     model: string;
     credits: number;
     operation: string;
@@ -63,17 +65,21 @@ export async function getAdminGenerationEvents(orderID: string) {
 export async function getGenerationEvents(orderID: string) {
     return (await apiRequest<{ items: GenerationEvent[] }>(`/api/billing/generation-orders/${orderID}/events`)).items;
 }
-export function getGenerationAccess(capability: "image" | "video" | "audio" | "text", model: string, meta: GenerationAccessMeta = {}) {
+export function getGenerationAccess(capability: "image" | "video" | "video-analysis" | "audio" | "transcription" | "text", model: string, meta: GenerationAccessMeta = {}) {
     return apiRequest<GenerationAccess>("/api/billing/generation-access", { method: "POST", body: JSON.stringify({ capability, model, ...meta }) });
 }
 export async function getPlatformModelOptions() {
     const result = await apiRequest<{ items: string[]; models?: PlatformModelOption[] }>("/api/platform/models");
     return result.models?.map((item) => ({ ...item, capabilities: item.capabilities || [] })) || result.items.map((name) => ({ name, protocol: "openai" as const, capabilities: [] }));
 }
+export async function getPlatformServiceOptions() {
+    const result = await apiRequest<{ services?: PlatformServiceOption[] }>("/api/platform/models");
+    return result.services || [];
+}
 export async function getPricingRules() {
     return (await apiRequest<{ items: PricingRule[] }>("/api/admin/pricing-rules")).items;
 }
-export function createPricingRule(input: Omit<PricingRule, "id" | "createdAt" | "updatedAt">) {
+export function createPricingRule(input: Omit<PricingRule, "id" | "ruleNumber" | "createdAt" | "updatedAt">) {
     return apiRequest<{ id: string }>("/api/admin/pricing-rules", { method: "POST", body: JSON.stringify(input) });
 }
 export function updatePricingRule(id: string, input: Partial<Pick<PricingRule, "credits" | "unitCredits" | "priority" | "billingMode" | "conditions" | "enabled" | "remark">>) {

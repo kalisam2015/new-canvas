@@ -65,7 +65,7 @@ func (a *app) listGenerationOrders(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "读取使用记录失败")
 			return
 		}
-		items = append(items, gin.H{"id": id, "capability": orderCapability, "model": model, "credits": credits, "status": orderStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, gin.H{"id": id, "capability": orderCapability, "model": model, "credits": displayCredit(credits), "status": orderStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "读取使用记录失败")

@@ -94,7 +94,7 @@ export function ModelPicker({ value, onChange, capability, className, fullWidth 
 }
 
 function emptyModelLabel(capability?: ModelCapability) {
-    const label = capability === "image" ? "生图" : capability === "video" ? "视频" : capability === "text" ? "文本" : capability === "audio" ? "音频" : "";
+    const label = capability === "image" ? "生图" : capability === "video" ? "视频" : capability === "video-analysis" ? "视频理解" : capability === "text" ? "文本" : capability === "audio" ? "音频" : "";
     return label ? `后台尚未启用${label}模型` : "后台尚未启用模型";
 }
 

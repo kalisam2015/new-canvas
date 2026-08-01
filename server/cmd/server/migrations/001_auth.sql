@@ -84,7 +84,8 @@ ALTER TABLE credit_ledger ADD CONSTRAINT credit_ledger_audit_log_id_fkey FOREIGN
 CREATE INDEX IF NOT EXISTS credit_ledger_user_created_idx ON credit_ledger (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS credit_ledger_created_idx ON credit_ledger (created_at DESC);
 CREATE INDEX IF NOT EXISTS credit_ledger_source_idx ON credit_ledger (source_type, reference_id);
-CREATE UNIQUE INDEX IF NOT EXISTS credit_ledger_generation_order_entry_idx ON credit_ledger (reference_id, type) WHERE source_type = 'generation_order' AND type IN ('generation_reserve', 'generation_refund');
+DROP INDEX IF EXISTS credit_ledger_generation_order_entry_idx;
+CREATE INDEX IF NOT EXISTS credit_ledger_generation_order_entry_idx ON credit_ledger (reference_id, type) WHERE source_type = 'generation_order' AND type IN ('generation_reserve', 'generation_refund');
 CREATE INDEX IF NOT EXISTS credit_ledger_audit_idx ON credit_ledger (audit_log_id);
 
 DROP TABLE IF EXISTS recharge_orders;
@@ -92,7 +93,7 @@ INSERT INTO credit_accounts (user_id) SELECT id FROM users ON CONFLICT DO NOTHIN
 
 CREATE TABLE IF NOT EXISTS pricing_rules (
     id UUID PRIMARY KEY,
-    capability VARCHAR(16) NOT NULL CHECK (capability IN ('image', 'video', 'audio', 'text')),
+    capability VARCHAR(32) NOT NULL CHECK (capability IN ('image', 'video', 'video-analysis', 'audio', 'transcription', 'text')),
     model VARCHAR(128) NOT NULL,
     credits BIGINT NOT NULL CHECK (credits > 0),
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -109,19 +110,23 @@ ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS billing_mode VARCHAR(32) NOT 
 ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS unit_credits BIGINT NOT NULL DEFAULT 0 CHECK (unit_credits >= 0);
 ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS conditions JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS rule_number BIGSERIAL;
 ALTER TABLE pricing_rules DROP CONSTRAINT IF EXISTS pricing_rules_capability_model_key;
 ALTER TABLE pricing_rules DROP CONSTRAINT IF EXISTS pricing_rules_credits_check;
 ALTER TABLE pricing_rules ADD CONSTRAINT pricing_rules_credits_check CHECK (credits >= 0);
 UPDATE pricing_rules SET billing_mode = 'per_item', unit_credits = CASE WHEN unit_credits > 0 THEN unit_credits ELSE credits END, credits = 0 WHERE capability = 'image';
+UPDATE pricing_rules SET capability = 'transcription' WHERE capability = 'audio' AND operation = 'transcription';
 
 ALTER TABLE pricing_rules DROP CONSTRAINT IF EXISTS pricing_rules_capability_check;
-ALTER TABLE pricing_rules ADD CONSTRAINT pricing_rules_capability_check CHECK (capability IN ('image', 'video', 'audio', 'text'));
+ALTER TABLE pricing_rules ALTER COLUMN capability TYPE VARCHAR(32);
+ALTER TABLE pricing_rules ADD CONSTRAINT pricing_rules_capability_check CHECK (capability IN ('image', 'video', 'video-analysis', 'audio', 'transcription', 'text'));
 CREATE UNIQUE INDEX IF NOT EXISTS pricing_rules_exact_match_idx ON pricing_rules (capability, model, operation, conditions);
+CREATE UNIQUE INDEX IF NOT EXISTS pricing_rules_rule_number_idx ON pricing_rules (rule_number);
 
 CREATE TABLE IF NOT EXISTS generation_orders (
     id UUID PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    capability VARCHAR(16) NOT NULL CHECK (capability IN ('image', 'video', 'audio', 'text')),
+    capability VARCHAR(32) NOT NULL CHECK (capability IN ('image', 'video', 'video-analysis', 'audio', 'transcription', 'text')),
     model VARCHAR(128) NOT NULL,
     channel_id VARCHAR(64) NOT NULL,
     credits BIGINT NOT NULL CHECK (credits > 0),
@@ -149,6 +154,10 @@ ALTER TABLE generation_orders ADD CONSTRAINT generation_orders_pricing_rule_id_f
     FOREIGN KEY (pricing_rule_id) REFERENCES pricing_rules(id) ON DELETE SET NULL;
 ALTER TABLE generation_orders DROP CONSTRAINT IF EXISTS generation_orders_status_check;
 ALTER TABLE generation_orders ADD CONSTRAINT generation_orders_status_check CHECK (status IN ('reserved', 'processing', 'submitted', 'completed', 'failed', 'refunded', 'cancelled', 'expired'));
+ALTER TABLE generation_orders DROP CONSTRAINT IF EXISTS generation_orders_capability_check;
+ALTER TABLE generation_orders ALTER COLUMN capability TYPE VARCHAR(32);
+UPDATE generation_orders SET capability = 'transcription' WHERE capability = 'audio' AND COALESCE(request_meta->>'operation', '') = 'transcription';
+ALTER TABLE generation_orders ADD CONSTRAINT generation_orders_capability_check CHECK (capability IN ('image', 'video', 'video-analysis', 'audio', 'transcription', 'text'));
 CREATE UNIQUE INDEX IF NOT EXISTS generation_orders_user_idempotency_idx ON generation_orders (user_id, idempotency_key) WHERE idempotency_key <> '';
 
 CREATE INDEX IF NOT EXISTS generation_orders_user_idx ON generation_orders (user_id, created_at DESC);
@@ -170,7 +179,7 @@ CREATE INDEX IF NOT EXISTS generation_events_order_idx ON generation_events (ord
 CREATE TABLE IF NOT EXISTS platform_channels (
     id UUID PRIMARY KEY,
     name VARCHAR(64) NOT NULL,
-    protocol VARCHAR(32) NOT NULL CHECK (protocol IN ('openai', 'gemini')),
+    protocol VARCHAR(32) NOT NULL CHECK (protocol IN ('openai', 'gemini', 'seedance', 'ark', 'deepgram')),
     channel_type VARCHAR(32) NOT NULL DEFAULT 'openai',
     base_url TEXT NOT NULL,
     api_key_encrypted TEXT NOT NULL,
@@ -186,17 +195,18 @@ CREATE TABLE IF NOT EXISTS platform_channels (
 ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS channel_type VARCHAR(32) NOT NULL DEFAULT 'openai';
 ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS capabilities TEXT[] NOT NULL DEFAULT ARRAY['text', 'image', 'audio', 'video'];
 ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS model_capabilities JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE platform_channels ADD COLUMN IF NOT EXISTS weight INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE platform_channels DROP CONSTRAINT IF EXISTS platform_channels_protocol_check;
 ALTER TABLE platform_channels DROP CONSTRAINT IF EXISTS platform_channels_channel_type_check;
 UPDATE platform_channels SET channel_type = 'openai' WHERE channel_type = 'openai_compatible';
 UPDATE platform_channels SET channel_type = 'gemini' WHERE protocol = 'gemini' AND channel_type = 'openai';
-UPDATE platform_channels SET channel_type = 'openai', protocol = 'openai' WHERE channel_type IN ('volcengine', 'doubao_video') OR protocol IN ('volcengine', 'doubao_video', 'seedance');
-ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_protocol_check CHECK (protocol IN ('openai', 'gemini'));
-ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_channel_type_check CHECK (channel_type IN ('openai', 'gemini'));
+UPDATE platform_channels SET channel_type = 'openai', protocol = 'openai' WHERE channel_type IN ('volcengine', 'doubao_video') OR protocol IN ('volcengine', 'doubao_video');
+ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_protocol_check CHECK (protocol IN ('openai', 'gemini', 'seedance', 'ark', 'deepgram'));
+ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_channel_type_check CHECK (channel_type IN ('openai', 'gemini', 'seedance', 'ark', 'deepgram'));
 ALTER TABLE platform_channels DROP CONSTRAINT IF EXISTS platform_channels_capabilities_check;
-ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_capabilities_check CHECK (cardinality(capabilities) > 0 AND capabilities <@ ARRAY['text', 'image', 'audio', 'video']::text[]);
+ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_capabilities_check CHECK (cardinality(capabilities) > 0 AND capabilities <@ ARRAY['text', 'video-analysis', 'image', 'audio', 'video', 'transcription']::text[]);
 ALTER TABLE platform_channels DROP CONSTRAINT IF EXISTS platform_channels_priority_check;
 ALTER TABLE platform_channels ADD CONSTRAINT platform_channels_priority_check CHECK (priority BETWEEN 0 AND 1000);
 ALTER TABLE platform_channels DROP CONSTRAINT IF EXISTS platform_channels_weight_check;
@@ -207,3 +217,29 @@ WHERE model_capabilities = '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS platform_channels_enabled_idx ON platform_channels (enabled);
 CREATE INDEX IF NOT EXISTS platform_channels_routing_idx ON platform_channels (enabled, priority DESC);
+
+CREATE TABLE IF NOT EXISTS credit_precision (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    scale INTEGER NOT NULL
+);
+INSERT INTO credit_precision (singleton, scale) VALUES (TRUE, 1) ON CONFLICT (singleton) DO NOTHING;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM credit_precision WHERE singleton = TRUE AND scale = 1) THEN
+        UPDATE credit_accounts SET balance = balance * 10;
+        UPDATE credit_ledger SET amount = amount * 10, balance_after = balance_after * 10;
+        UPDATE pricing_rules SET credits = credits * 10, unit_credits = unit_credits * 10;
+        UPDATE pricing_rules
+        SET conditions = jsonb_set(
+            conditions,
+            '{videoTiers}',
+            COALESCE((
+                SELECT jsonb_agg(jsonb_set(tier, '{credits}', to_jsonb((tier->>'credits')::numeric * 10), TRUE))
+                FROM jsonb_array_elements(conditions->'videoTiers') AS tier
+            ), '[]'::jsonb)
+        )
+        WHERE jsonb_typeof(conditions->'videoTiers') = 'array';
+        UPDATE generation_orders SET credits = credits * 10;
+        UPDATE credit_precision SET scale = 10 WHERE singleton = TRUE;
+    END IF;
+END $$;

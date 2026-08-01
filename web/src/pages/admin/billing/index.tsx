@@ -1,16 +1,20 @@
 import { useEffect, useState } from "react";
-import { App, Button, Drawer, Form, Input, InputNumber, Select, Space, Switch, Table, Tag } from "antd";
+import { Alert, App, Button, Drawer, Form, Input, InputNumber, Select, Space, Switch, Table, Tag } from "antd";
 import { BadgeDollarSign, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { createPricingRule, deletePricingRule, getPlatformModelOptions, getPricingRules, updatePricingRule, type PlatformModelOption, type PricingRule, type VideoPricingTier } from "@/services/api/billing";
+import { createPricingRule, deletePricingRule, getPlatformModelOptions, getPlatformServiceOptions, getPricingRules, updatePricingRule, type PlatformModelOption, type PlatformServiceOption, type PricingRule, type VideoPricingTier } from "@/services/api/billing";
+import { getAdminChannels, type PlatformChannel } from "@/services/api/channels";
 
-const names = { image: "生图", video: "生视频", audio: "生音频", text: "文本生成" };
+const names = { text: "文本", "video-analysis": "视频理解", image: "图片", audio: "音频", transcription: "语音转写", video: "视频" };
 const operations = {
     image: [
+        { value: "*", label: "不限操作（文生图和图生图同价）" },
         { value: "generate", label: "文生图" },
         { value: "edit", label: "图生图（编辑）" },
     ],
     video: [{ value: "generate", label: "生成视频" }],
+    "video-analysis": [{ value: "analyze", label: "分析视频" }],
     audio: [{ value: "generate", label: "生成音频" }],
+    transcription: [{ value: "transcription", label: "语音转写（Deepgram 逐字时间点）" }],
     text: [{ value: "generate", label: "生成文本" }],
 };
 const billingModes = [
@@ -20,7 +24,7 @@ const billingModes = [
     { value: "per_1k_chars", label: "每千字符" },
     { value: "per_1k_tokens", label: "每千输入 Token（估算）" },
 ];
-const capabilityBillingModes = { image: ["per_item"], video: ["fixed", "per_second"], audio: ["fixed", "per_1k_chars"], text: ["fixed", "per_1k_chars", "per_1k_tokens"] };
+const capabilityBillingModes = { image: ["per_item"], video: ["per_second"], "video-analysis": ["fixed"], audio: ["fixed", "per_second", "per_1k_chars"], transcription: ["per_second"], text: ["fixed", "per_1k_chars", "per_1k_tokens"] };
 type Values = {
     capability: keyof typeof names;
     model: string;
@@ -40,21 +44,26 @@ type Values = {
     generateAudio?: boolean;
     format?: string;
     tokenTier?: string;
-    videoTiers?: Array<{ duration?: number; resolution?: string; credits?: number }>;
+    charsPerSecond?: number;
+    videoTiers?: Array<{ resolution?: string; credits?: number }>;
 };
 
 export default function AdminBillingPage() {
     const { message, modal } = App.useApp();
     const [items, setItems] = useState<PricingRule[]>([]);
     const [models, setModels] = useState<PlatformModelOption[]>([]);
+    const [services, setServices] = useState<PlatformServiceOption[]>([]);
+    const [channels, setChannels] = useState<PlatformChannel[]>([]);
     const [editing, setEditing] = useState<PricingRule | "new" | null>(null);
     const [loading, setLoading] = useState(false);
     const load = async () => {
         setLoading(true);
         try {
-            const [rules, modelItems] = await Promise.all([getPricingRules(), getPlatformModelOptions()]);
+            const [rules, modelItems, serviceItems, channelItems] = await Promise.all([getPricingRules(), getPlatformModelOptions(), getPlatformServiceOptions(), getAdminChannels()]);
             setItems(rules);
             setModels(modelItems);
+            setServices(serviceItems);
+            setChannels(channelItems);
         } catch (e) {
             message.error(e instanceof Error ? e.message : "计费规则读取失败");
         } finally {
@@ -63,7 +72,7 @@ export default function AdminBillingPage() {
     };
     const remove = (rule: PricingRule) =>
         modal.confirm({
-            title: `删除「${rule.model === "*" ? "不限模型" : rule.model}」计费规则？`,
+            title: `删除规则 #${rule.ruleNumber}（${rule.model === "*" ? "不限模型" : rule.model}）？`,
             content: "删除后只影响后续生成的价格匹配；历史订单、价格快照和消费记录会完整保留。",
             okText: "删除",
             okButtonProps: { danger: true },
@@ -79,7 +88,7 @@ export default function AdminBillingPage() {
         });
     const toggleEnabled = (rule: PricingRule) =>
         modal.confirm({
-            title: `${rule.enabled ? "停用" : "启用"}“${rule.model === "*" ? "不限模型" : rule.model}”计费规则？`,
+            title: `${rule.enabled ? "停用" : "启用"}规则 #${rule.ruleNumber}（${rule.model === "*" ? "不限模型" : rule.model}）？`,
             content: rule.enabled ? "停用后，新生成请求不会再使用此规则；已有订单和消费记录不受影响。" : "启用后，此规则会重新参与新生成请求的价格匹配。",
             okText: rule.enabled ? "停用" : "启用",
             okButtonProps: rule.enabled ? { danger: true } : undefined,
@@ -121,6 +130,7 @@ export default function AdminBillingPage() {
                     dataSource={items}
                     scroll={{ x: 1000 }}
                     columns={[
+                        { title: "编号", dataIndex: "ruleNumber", width: 80, render: (value) => `#${value}` },
                         { title: "能力", dataIndex: "capability", render: (v) => names[v as keyof typeof names] },
                         { title: "模型", dataIndex: "model", render: (value) => (value === "*" ? "不限模型" : value) },
                         { title: "操作", dataIndex: "operation", render: (value, rule) => operationLabel(rule.capability, value) },
@@ -130,7 +140,7 @@ export default function AdminBillingPage() {
                         {
                             title: "条件",
                             dataIndex: "conditions",
-                            render: (v) => pricingConditions(v),
+                            render: (v, rule) => pricingConditions(v, rule),
                         },
                         {
                             title: "状态",
@@ -158,6 +168,8 @@ export default function AdminBillingPage() {
                 key={editing === "new" ? "new" : editing?.id || "closed"}
                 editing={editing}
                 models={models}
+                services={services}
+                channels={channels}
                 onClose={() => setEditing(null)}
                 onSaved={async () => {
                     setEditing(null);
@@ -173,21 +185,23 @@ function operationLabel(capability: keyof typeof operations, operation: string) 
 }
 
 function pricingLabel(rule: PricingRule) {
-    if (Array.isArray(rule.conditions.videoTiers)) return `${rule.conditions.videoTiers.length} 组组合价`;
+    if (rule.capability === "video" && rule.billingMode !== "per_second") return "旧版规则，需重建";
+    if (rule.capability === "video") return `${rule.unitCredits} 点/秒${Array.isArray(rule.conditions.videoTiers) && rule.conditions.videoTiers.length ? ` · ${rule.conditions.videoTiers.length} 个分辨率单价` : ""}`;
     if (rule.billingMode === "per_item") return `${rule.unitCredits} 点/张`;
-    if (rule.billingMode === "per_second") return `${rule.credits} + ${rule.unitCredits} 点/秒`;
+    if (rule.billingMode === "per_second") return `${rule.unitCredits} 点/秒${rule.capability === "audio" && rule.operation === "generate" && rule.conditions.charsPerSecond ? ` · ${rule.conditions.charsPerSecond} 字/秒` : ""}`;
     if (rule.billingMode === "per_1k_chars") return `${rule.credits} + ${rule.unitCredits} 点/千字符`;
     if (rule.billingMode === "per_1k_tokens") return `${rule.credits} + ${rule.unitCredits} 点/千输入 Token（估算）`;
     return `${rule.credits} 点/请求`;
 }
 
-function pricingConditions(conditions: PricingRule["conditions"]) {
+function pricingConditions(conditions: PricingRule["conditions"], rule?: PricingRule) {
     const tiers: VideoPricingTier[] = Array.isArray(conditions.videoTiers) ? conditions.videoTiers : [];
     return (
         <Space size={[4, 4]} wrap>
+            {rule?.capability === "video" && rule.billingMode !== "per_second" ? <Tag color="warning">旧版规则，请删除后按每秒计费重建</Tag> : null}
             {tiers.map((tier, index) => (
-                <Tag key={`${String(tier.duration)}-${String(tier.resolution)}-${index}`} color="blue">
-                    {tier.duration || "不限"} 秒 / {tier.resolution || "不限"}：{tier.credits} 点
+                <Tag key={`${String(tier.resolution)}-${index}`} color="blue">
+                    {tier.resolution || "不限分辨率"}：{tier.credits} 点/秒
                 </Tag>
             ))}
             {Object.entries(conditions || {})
@@ -200,35 +214,54 @@ function pricingConditions(conditions: PricingRule["conditions"]) {
 }
 
 function conditionLabel(key: string) {
-    return ({ size: "尺寸", quality: "清晰度", duration: "时长", resolution: "分辨率", ratio: "比例", generateAudio: "包含音频", format: "格式", tokenTier: "Token 档位" } as Record<string, string>)[key] || key;
+    return ({ size: "尺寸", quality: "清晰度", duration: "时长", resolution: "分辨率", ratio: "比例", generateAudio: "包含音频", format: "格式", tokenTier: "Token 档位", charsPerSecond: "每秒字符数" } as Record<string, string>)[key] || key;
 }
 
-function RuleDrawer({ editing, models, onClose, onSaved }: { editing: PricingRule | "new" | null; models: PlatformModelOption[]; onClose: () => void; onSaved: () => Promise<void> }) {
+function RuleDrawer({ editing, models, services, channels, onClose, onSaved }: { editing: PricingRule | "new" | null; models: PlatformModelOption[]; services: PlatformServiceOption[]; channels: PlatformChannel[]; onClose: () => void; onSaved: () => Promise<void> }) {
     const { message } = App.useApp();
     const [form] = Form.useForm<Values>();
     const capability = Form.useWatch("capability", form) || "image";
+    const operation = Form.useWatch("operation", form) || "generate";
     const billingMode = Form.useWatch("billingMode", form) || "per_item";
     const useImageConditions = Form.useWatch("useImageConditions", form) || false;
+    const transcriptionService = services.find((item) => item.capability === "transcription" && item.operation === "transcription");
+    const transcriptionChannel = channels.find((item) => item.channelType === "deepgram" && item.enabled && item.models.length > 0);
+    const transcriptionModel = transcriptionService?.name || (transcriptionChannel ? `deepgram-${transcriptionChannel.models[0]}` : "");
+    const isTranscription = capability === "transcription" && operation === "transcription";
+    const isAudioPerSecond = capability === "audio" && operation === "generate" && billingMode === "per_second";
     const isNew = editing === "new";
+    const displayedTranscriptionModel = isNew ? transcriptionModel : editing && editing !== "new" ? editing.model : transcriptionModel;
     const initial = isNew
-        ? { capability: "image", operation: "generate", billingMode: "per_item", credits: 0, unitCredits: 1, priority: 0, enabled: true, useImageConditions: false, videoTiers: [{ credits: 1 }] }
+        ? { capability: "image", operation: "generate", billingMode: "per_item", credits: 0, unitCredits: 1, charsPerSecond: 5, format: "*", priority: 0, enabled: true, useImageConditions: false, videoTiers: [] }
         : editing
           ? {
                 ...editing,
                 ...(editing.capability === "image" ? { billingMode: "per_item", credits: 0, useImageConditions: Boolean(editing.conditions.size || editing.conditions.quality) } : {}),
+                ...(editing.capability === "transcription" && editing.operation === "transcription" ? { billingMode: "per_second", credits: 0 } : {}),
                 ...editing.conditions,
-                ...(editing.capability === "video" && !Array.isArray(editing.conditions.videoTiers) ? { videoTiers: [{ duration: editing.conditions.duration as number | undefined, resolution: editing.conditions.resolution as string | undefined, credits: editing.credits }] } : {}),
+                ...(editing.capability === "audio" || editing.capability === "transcription" ? { format: editing.conditions.format || "*" } : {}),
+                ...(editing.capability === "video" && Array.isArray(editing.conditions.videoTiers) ? { videoTiers: editing.conditions.videoTiers } : {}),
             }
           : undefined;
+    useEffect(() => {
+        if (isTranscription && displayedTranscriptionModel && form.getFieldValue("model") !== displayedTranscriptionModel) {
+            form.setFieldValue("model", displayedTranscriptionModel);
+        }
+    }, [displayedTranscriptionModel, form, isTranscription]);
     const save = async (v: Values) => {
-        const conditionKeys = v.capability === "image" ? (v.useImageConditions ? ["size", "quality"] : []) : v.capability === "video" ? ["ratio", "generateAudio"] : v.capability === "audio" ? ["format"] : ["tokenTier"];
-        const conditions: PricingRule["conditions"] = Object.fromEntries(conditionKeys.map((k) => [k, v[k as keyof Values]]).filter(([, value]) => value !== undefined && value !== ""));
-        if (v.capability === "video") conditions.videoTiers = (v.videoTiers || []).map((tier) => ({ duration: tier.duration || undefined, resolution: tier.resolution?.trim() || undefined, credits: tier.credits || 0 }));
-        const mode = v.capability === "image" ? "per_item" : v.capability === "video" ? "fixed" : v.billingMode;
-        const credits = mode === "per_item" ? 0 : v.capability === "video" ? 1 : v.credits || 0;
+        const conditionKeys = v.capability === "image" ? (v.useImageConditions ? ["size", "quality"] : []) : v.capability === "video" ? ["ratio", "generateAudio"] : v.capability === "transcription" ? ["format"] : v.capability === "audio" ? ["format", ...(v.operation === "generate" && v.billingMode === "per_second" ? ["charsPerSecond"] : [])] : v.capability === "text" ? ["tokenTier"] : [];
+        const conditions: PricingRule["conditions"] = Object.fromEntries(conditionKeys.map((k) => [k, v[k as keyof Values]]).filter(([, value]) => value !== undefined && value !== "" && value !== "*"));
+        if (v.capability === "video" && v.videoTiers?.length) conditions.videoTiers = v.videoTiers.map((tier) => ({ resolution: tier.resolution?.trim() || "", credits: tier.credits || 0 }));
+        const mode = v.capability === "image" ? "per_item" : v.capability === "video" || v.capability === "transcription" ? "per_second" : v.billingMode;
+        const credits = mode === "per_item" || v.capability === "video" || v.capability === "transcription" || (v.capability === "audio" && v.operation === "generate" && mode === "per_second") ? 0 : v.credits || 0;
         const unitCredits = mode === "fixed" ? 0 : v.unitCredits || 0;
         try {
-            if (isNew) await createPricingRule({ capability: v.capability, model: v.model, operation: v.operation, billingMode: mode, credits, unitCredits, priority: v.priority || 0, conditions, enabled: v.enabled, remark: v.remark || "" });
+            const model = v.capability === "transcription" ? displayedTranscriptionModel : v.model;
+            if (isNew && v.capability === "transcription" && !model) {
+                message.error("请先在渠道管理中启用 Deepgram 语音转写渠道并配置 API Key");
+                return;
+            }
+            if (isNew) await createPricingRule({ capability: v.capability, model, operation: v.operation, billingMode: mode, credits, unitCredits, priority: v.priority || 0, conditions, enabled: v.enabled, remark: v.remark || "" });
             else if (editing) await updatePricingRule(editing.id, { billingMode: mode, credits, unitCredits, priority: v.priority || 0, conditions, enabled: v.enabled, remark: v.remark || "" });
             await onSaved();
         } catch (e) {
@@ -236,7 +269,7 @@ function RuleDrawer({ editing, models, onClose, onSaved }: { editing: PricingRul
         }
     };
     return (
-        <Drawer title={isNew ? "新增计费规则" : "编辑计费规则"} open={Boolean(editing)} onClose={onClose} width={500} destroyOnHidden>
+        <Drawer title={isNew ? "新增计费规则" : `编辑计费规则 #${editing && editing !== "new" ? editing.ruleNumber : ""}`} open={Boolean(editing)} onClose={onClose} width={500} destroyOnHidden>
             {editing ? (
                 <Form form={form} key={isNew ? "new" : editing.id} layout="vertical" initialValues={initial} onFinish={save}>
                     <Form.Item name="capability" label="能力" rules={[{ required: true }]}>
@@ -244,43 +277,85 @@ function RuleDrawer({ editing, models, onClose, onSaved }: { editing: PricingRul
                             disabled={!isNew}
                             options={Object.entries(names).map(([value, label]) => ({ value, label }))}
                             onChange={(value: keyof typeof names) => {
-                                const mode = capabilityBillingModes[value][0] as PricingRule["billingMode"];
+                                const isTranscriptionCapability = value === "transcription";
+                                const operation = isTranscriptionCapability ? "transcription" : operations[value][0].value;
+                                const mode = (value === "video" || isTranscriptionCapability ? "per_second" : capabilityBillingModes[value][0]) as PricingRule["billingMode"];
                                 form.setFieldsValue({
-                                    model: undefined,
-                                    operation: "generate",
+                                    model: isTranscriptionCapability ? transcriptionModel || "" : undefined,
+                                    operation,
                                     billingMode: mode,
-                                    credits: mode === "per_item" ? 0 : 1,
+                                    credits: mode === "per_item" || isTranscriptionCapability ? 0 : 1,
                                     unitCredits: mode === "fixed" ? 0 : 1,
+                                    charsPerSecond: undefined,
+                                    format: isTranscriptionCapability ? "*" : undefined,
                                     useImageConditions: false,
                                     size: undefined,
                                     quality: undefined,
-                                    videoTiers: value === "video" ? [{ credits: 1 }] : undefined,
+                                    videoTiers: value === "video" ? [] : undefined,
                                 });
                             }}
                         />
                     </Form.Item>
-                    <Form.Item name="model" label="模型" rules={[{ required: true }]}>
-                        <Select disabled={!isNew} options={[{ value: "*", label: "不限模型（该能力默认价）" }, ...models.filter((item) => item.capabilities.includes(capability)).map((item) => ({ value: item.name, label: item.name }))]} />
-                    </Form.Item>
+                    {isTranscription ? (
+                        <>
+                            <Form.Item name="model" hidden>
+                                <Input />
+                            </Form.Item>
+                            <Form.Item label="模型">
+                                <Input disabled value={displayedTranscriptionModel || "请先在渠道管理中配置 Deepgram 渠道"} />
+                            </Form.Item>
+                        </>
+                    ) : (
+                        <Form.Item name="model" label="模型" rules={[{ required: true }]}>
+                            <Select disabled={!isNew} options={[{ value: "*", label: "不限模型（该能力默认价）" }, ...models.filter((item) => item.capabilities.includes(capability)).map((item) => ({ value: item.name, label: item.name }))]} />
+                        </Form.Item>
+                    )}
                     <Form.Item name="operation" label="操作">
-                        <Select disabled={!isNew} options={operations[capability]} />
+                        <Select
+                            disabled={!isNew}
+                            options={operations[capability]}
+                            onChange={(value) => {
+                                if (capability === "transcription" && value === "transcription") form.setFieldsValue({ model: transcriptionModel || "", billingMode: "per_second", credits: 0, unitCredits: 1, charsPerSecond: undefined, format: "*" });
+                                if (capability === "audio" && value === "generate") form.setFieldsValue({ model: undefined, billingMode: "fixed", credits: 1, unitCredits: 0, charsPerSecond: 5, format: "*" });
+                            }}
+                        />
                     </Form.Item>
-                    {capability !== "video" ? <Form.Item name="billingMode" label="计费方式">
-                        <Select disabled={capability === "image"} options={billingModes.filter((item) => capabilityBillingModes[capability].includes(item.value))} />
+                    {isTranscription ? (
+                        <Alert
+                            className="mb-4"
+                            type="info"
+                            showIcon
+                            message="Deepgram 转写计费"
+                            description="视频反推开启原片口播校准时，会额外按原媒体实际时长扣除这条语音转写费用；转写失败会自动退款。"
+                        />
+                    ) : null}
+                    {capability !== "video" ? <Form.Item name="billingMode" label="计费方式" extra={isTranscription ? "上传媒体时按完整秒向上取整预扣；转写失败会自动退款。" : undefined}>
+                        <Select
+                            disabled={capability === "image" || isTranscription}
+                            options={billingModes.filter((item) => (isTranscription ? ["per_second"] : capabilityBillingModes[capability]).includes(item.value))}
+                            onChange={(value) => {
+                                if (capability === "audio" && operation === "generate" && value === "per_second") form.setFieldsValue({ credits: 0, charsPerSecond: form.getFieldValue("charsPerSecond") || 5 });
+                            }}
+                        />
                     </Form.Item> : null}
-                    {capability !== "video" ? <Space className="w-full" align="start">
-                        {billingMode !== "per_item" ? (
-                            <Form.Item name="credits" label={billingMode === "fixed" ? "每次请求点数" : "基础点数"} rules={[{ required: true }]}>
-                                <InputNumber min={0} precision={0} />
+                    {capability !== "video" ? <Space className="w-full" align="start" wrap>
+                        {billingMode !== "per_item" && !isTranscription && !isAudioPerSecond ? (
+                            <Form.Item name="credits" label={billingMode === "fixed" ? "每次请求点数" : "基础点数"} rules={[{ required: true, type: "number", min: 0, message: "请填写有效点数" }]}>
+                                <InputNumber min={0} precision={1} step={0.1} />
                             </Form.Item>
                         ) : null}
                         {billingMode !== "fixed" ? (
                             <Form.Item
                                 name="unitCredits"
                                 label={billingMode === "per_item" ? "每张点数" : billingMode === "per_second" ? "每秒点数" : billingMode === "per_1k_chars" ? "每千字符点数" : "每千输入 Token 点数（估算）"}
-                                rules={[{ required: true }]}
+                                rules={[{ required: true, type: "number", min: 0.1, message: "单位点数至少为 0.1" }]}
                             >
-                                <InputNumber min={1} precision={0} />
+                                <InputNumber min={0.1} precision={1} step={0.1} />
+                            </Form.Item>
+                        ) : null}
+                        {isAudioPerSecond ? (
+                            <Form.Item name="charsPerSecond" label="每秒字符数" extra="预估时长 = 输入字符数 ÷ 每秒字符数，向上取整后按每秒点数预扣。" rules={[{ required: true, type: "number", min: 1, max: 100, message: "每秒字符数需为 1-100 的整数" }]}>
+                                <InputNumber min={1} max={100} precision={0} step={1} />
                             </Form.Item>
                         ) : null}
                     </Space> : null}
@@ -307,26 +382,28 @@ function RuleDrawer({ editing, models, onClose, onSaved }: { editing: PricingRul
                     ) : null}
                     {capability === "video" ? (
                         <>
-                            <Form.List name="videoTiers" rules={[{ validator: async (_, tiers) => { if (!tiers?.length) throw new Error("请至少添加一组视频价格"); } }]}>
+                            <Form.Item name="unitCredits" label="默认每秒点数" rules={[{ required: true, type: "number", min: 0.1, message: "默认每秒点数至少为 0.1" }]}>
+                                <InputNumber min={0.1} precision={1} step={0.1} />
+                            </Form.Item>
+                            <Form.List name="videoTiers">
                                 {(fields, { add, remove }, { errors }) => (
                                     <div className="mb-5 border-y border-black/10 py-4 dark:border-white/10">
                                         <div className="mb-3 flex items-center justify-between gap-3">
                                             <div>
-                                                <div className="text-sm font-medium">视频价格组合</div>
-                                                <div className="mt-1 text-xs text-stone-500">时长或分辨率留空表示不限，匹配时优先使用更具体的组合。</div>
+                                                <div className="text-sm font-medium">分辨率单价（可选）</div>
+                                                <div className="mt-1 text-xs text-stone-500">不添加时所有分辨率使用默认每秒点数；添加后，匹配的分辨率使用对应每秒点数。</div>
                                             </div>
-                                            <Button type="text" icon={<Plus className="size-4" />} title="添加价格组合" onClick={() => add({ credits: 1 })} />
+                                            <Button type="text" icon={<Plus className="size-4" />} title="添加分辨率单价" onClick={() => add({ credits: 1 })} />
                                         </div>
                                         <div className="space-y-2">
-                                            <div className="grid grid-cols-[96px_minmax(0,1fr)_92px_28px] gap-2 px-1 text-xs text-stone-500">
-                                                <span>时长（秒）</span><span>分辨率</span><span>价格（点）</span><span />
+                                            <div className="grid grid-cols-[minmax(0,1fr)_120px_28px] gap-2 px-1 text-xs text-stone-500">
+                                                <span>分辨率</span><span>每秒点数</span><span />
                                             </div>
                                             {fields.map((field) => (
-                                                <div key={field.key} className="grid grid-cols-[96px_minmax(0,1fr)_92px_28px] items-start gap-2">
-                                                    <Form.Item name={[field.name, "duration"]} className="!mb-0"><InputNumber min={1} placeholder="时长" className="!w-full" /></Form.Item>
-                                                    <Form.Item name={[field.name, "resolution"]} className="!mb-0"><Input placeholder="分辨率不限" /></Form.Item>
-                                                    <Form.Item name={[field.name, "credits"]} rules={[{ required: true, message: "请填点数" }]} className="!mb-0"><InputNumber min={1} precision={0} placeholder="点数" className="!w-full" /></Form.Item>
-                                                    <Button danger type="text" icon={<Trash2 className="size-4" />} title="移除此价格组合" disabled={fields.length === 1} onClick={() => remove(field.name)} />
+                                                <div key={field.key} className="grid grid-cols-[minmax(0,1fr)_120px_28px] items-start gap-2">
+                                                    <Form.Item name={[field.name, "resolution"]} rules={[{ required: true, message: "请填写分辨率" }]} className="!mb-0"><Input placeholder="例如 720p" /></Form.Item>
+                                                    <Form.Item name={[field.name, "credits"]} rules={[{ required: true, type: "number", min: 0.1, message: "每秒点数至少为 0.1" }]} className="!mb-0"><InputNumber min={0.1} precision={1} step={0.1} placeholder="点/秒" className="!w-full" /></Form.Item>
+                                                    <Button danger type="text" icon={<Trash2 className="size-4" />} title="移除分辨率单价" onClick={() => remove(field.name)} />
                                                 </div>
                                             ))}
                                         </div>
@@ -347,9 +424,9 @@ function RuleDrawer({ editing, models, onClose, onSaved }: { editing: PricingRul
                     <Form.Item name="priority" label="优先级" extra="多条规则都符合时，数值较高的规则优先。">
                         <InputNumber min={0} max={1000} precision={0} />
                     </Form.Item>
-                    {capability === "audio" ? (
+                    {capability === "audio" || capability === "transcription" ? (
                         <Form.Item name="format" label="格式">
-                            <Select allowClear options={["mp3", "wav", "opus", "aac"].map((value) => ({ value, label: value }))} />
+                            <Select options={[{ value: "*", label: "不限格式" }, ...["mp3", "wav", "opus", "aac"].map((value) => ({ value, label: value }))]} />
                         </Form.Item>
                     ) : null}
                     {capability === "text" ? (

@@ -57,7 +57,7 @@ export default function AdminUsersPage() {
                     <Form.Item label="昵称" name="displayName" rules={[{ required: true, message: "请输入昵称" }]}><Input maxLength={32} /></Form.Item>
                     <Form.Item label="账户状态" name="status"><Select options={[{ value: "active", label: "启用" }, { value: "disabled", label: "禁用" }]} /></Form.Item>
                     <Form.Item label="角色" name="role"><Select options={[{ value: "user", label: "用户" }, { value: "admin", label: "管理员" }]} /></Form.Item>
-                    <Form.Item label="账户额度" name="balance" extra="填写当前账户应保留的总点数；变更会写入额度流水。"><InputNumber min={0} precision={0} className="!w-full" addonAfter="点" /></Form.Item>
+                    <Form.Item label="账户额度" name="balance" extra="填写当前账户应保留的总点数；变更会写入额度流水。"><InputNumber min={0} precision={1} step={0.1} className="!w-full" addonAfter="点" /></Form.Item>
                     <Form.Item label="重置密码" name="password" extra="留空则保持原密码；设置后该用户所有设备需要重新登录。"><Input.Password placeholder="至少 8 位" /></Form.Item>
                     <Form.Item label="管理员备注" name="remark"><Input.TextArea maxLength={500} rows={3} /></Form.Item>
                     <Space className="w-full" direction="vertical" size={10}><Button type="primary" htmlType="submit" block loading={saving}>保存修改</Button><Button block onClick={() => setEditing(null)}>取消</Button></Space>

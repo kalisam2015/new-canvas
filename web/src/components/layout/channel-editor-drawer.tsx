@@ -2,7 +2,7 @@ import { Button, Drawer, Input, Segmented, Select, Space } from "antd";
 import { ListPlus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { defaultBaseUrlForApiFormat, guessCapability, normalizeChannelModels, type ApiCallFormat, type ChannelModel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { defaultBaseUrlForApiFormat, guessCapability, normalizeChannelModels, type ApiCallFormat, type AudioCallMode, type ChannelModel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 import { ModelScriptEditor } from "./model-script-editor";
 import { ModelSelectModal } from "./model-select-modal";
 
@@ -14,11 +14,22 @@ const apiFormatOptions: Array<{ label: string; value: ApiCallFormat }> = [
 const capabilityOptions: Array<{ label: string; value: ModelCapability }> = [
     { label: "生图", value: "image" },
     { label: "视频", value: "video" },
+    { label: "视频理解", value: "video-analysis" },
     { label: "文本", value: "text" },
     { label: "音频", value: "audio" },
 ];
 
-type ScriptTarget = { name: string; capability: ModelCapability; value: string };
+const audioModeOptions: Array<{ label: string; value: AudioCallMode }> = [
+    { label: "OpenAI 兼容", value: "openai" },
+    { label: "V3 时间戳", value: "volcengine-v3" },
+];
+
+type ScriptTarget = {
+    name: string;
+    capability: ModelCapability;
+    value: string;
+    field: "script" | "videoAnalysisScript";
+};
 
 export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: boolean; channel: ModelChannel | null; onSave: (channel: ModelChannel) => void; onClose: () => void }) {
     const [draft, setDraft] = useState<ModelChannel | null>(channel);
@@ -45,7 +56,8 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     };
 
     const setCapability = (name: string, capability: ModelCapability) => setModels(draft.models.map((model) => (model.name === name ? { ...model, capability } : model)));
-    const setScript = (name: string, script: string) => setModels(draft.models.map((model) => (model.name === name ? { ...model, script: script || undefined } : model)));
+    const setAudioMode = (name: string, audioMode: AudioCallMode) => setModels(draft.models.map((model) => (model.name === name ? { ...model, audioMode: audioMode === "openai" ? undefined : audioMode } : model)));
+    const setScript = (name: string, field: ScriptTarget["field"], script: string) => setModels(draft.models.map((model) => (model.name === name ? { ...model, [field]: script || undefined } : model)));
     const removeModel = (name: string) => setModels(draft.models.filter((model) => model.name !== name));
 
     const save = () => {
@@ -107,9 +119,15 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
                             </span>
                             <div className="flex shrink-0 items-center gap-2">
                                 <Segmented size="small" value={model.capability} options={capabilityOptions} onChange={(value) => setCapability(model.name, value as ModelCapability)} />
-                                <Button size="small" type={model.script ? "primary" : "default"} ghost={Boolean(model.script)} onClick={() => setScriptTarget({ name: model.name, capability: model.capability, value: model.script || "" })}>
+                                {model.capability === "audio" ? <Select size="small" className="w-32" value={model.audioMode || "openai"} options={audioModeOptions} onChange={(value) => setAudioMode(model.name, value)} /> : null}
+                                <Button size="small" type={model.script ? "primary" : "default"} ghost={Boolean(model.script)} onClick={() => setScriptTarget({ name: model.name, capability: model.capability, value: model.script || "", field: "script" })}>
                                     {model.script ? "脚本已设" : "调用脚本"}
                                 </Button>
+                                {model.capability !== "video-analysis" && (
+                                    <Button size="small" type={model.videoAnalysisScript ? "primary" : "default"} ghost={Boolean(model.videoAnalysisScript)} onClick={() => setScriptTarget({ name: model.name, capability: "video-analysis", value: model.videoAnalysisScript || "", field: "videoAnalysisScript" })}>
+                                        {model.videoAnalysisScript ? "视频理解脚本已设" : "视频理解脚本"}
+                                    </Button>
+                                )}
                                 <Button size="small" danger type="text" icon={<Trash2 className="size-3.5" />} onClick={() => removeModel(model.name)} />
                             </div>
                         </div>
@@ -126,7 +144,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
                 capability={scriptTarget?.capability || "text"}
                 modelName={scriptTarget?.name || ""}
                 value={scriptTarget?.value || ""}
-                onSave={(script) => scriptTarget && setScript(scriptTarget.name, script)}
+                onSave={(script) => scriptTarget && setScript(scriptTarget.name, scriptTarget.field, script)}
                 onClose={() => setScriptTarget(null)}
             />
         </Drawer>

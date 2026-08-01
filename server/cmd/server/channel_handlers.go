@@ -38,10 +38,7 @@ func (a *app) platformModels(c *gin.Context) {
 			}
 		}
 	}
-	for _, channel := range a.config.channels {
-		addModels(channel.Protocol, channel.Models, channel.ModelCapabilities)
-	}
-	rows, err := a.db.Query(c, "SELECT protocol, models, model_capabilities FROM platform_channels WHERE enabled = TRUE")
+	rows, err := a.db.Query(c, "SELECT protocol, models, model_capabilities FROM platform_channels WHERE enabled = TRUE AND protocol <> 'deepgram' ORDER BY priority DESC, weight DESC, created_at ASC")
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -62,15 +59,58 @@ func (a *app) platformModels(c *gin.Context) {
 	sort.Strings(items)
 	models := make([]gin.H, 0, len(items))
 	for _, model := range items {
-		values := make([]string, 0, 4)
-		for _, capability := range []string{"text", "image", "video", "audio"} {
+		values := make([]string, 0, 5)
+		for _, capability := range []string{"text", "video-analysis", "image", "video", "audio", "transcription"} {
 			if modelCapabilities[model][capability] {
 				values = append(values, capability)
 			}
 		}
 		models = append(models, gin.H{"name": model, "protocol": modelProtocols[model], "capabilities": values})
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "models": models})
+	c.JSON(http.StatusOK, gin.H{"items": items, "models": models, "services": a.deepgramServices(c)})
+}
+
+func (a *app) deepgramServices(ctx context.Context) []gin.H {
+	rows, err := a.db.Query(ctx, "SELECT models, api_key_encrypted FROM platform_channels WHERE protocol='deepgram' AND enabled=TRUE ORDER BY priority DESC, created_at ASC")
+	if err != nil {
+		if strings.TrimSpace(a.config.deepgramKey) == "" {
+			return nil
+		}
+		return []gin.H{{"name": "deepgram-" + strings.TrimSpace(a.config.deepgramModel), "capability": "transcription", "operation": "transcription", "configured": true}}
+	}
+	defer rows.Close()
+	configured := map[string]bool{}
+	for rows.Next() {
+		var models []string
+		var encrypted string
+		if rows.Scan(&models, &encrypted) != nil {
+			continue
+		}
+		key, decryptErr := a.decryptChannelKey(encrypted)
+		if decryptErr != nil || strings.TrimSpace(key) == "" {
+			continue
+		}
+		for _, model := range models {
+			name := "deepgram-" + normalizeModelName(model)
+			if name == "deepgram-" {
+				continue
+			}
+			configured[name] = true
+		}
+	}
+	names := make([]string, 0, len(configured))
+	for name := range configured {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	services := make([]gin.H, 0, len(names))
+	for _, name := range names {
+		services = append(services, gin.H{"name": name, "capability": "transcription", "operation": "transcription", "configured": configured[name]})
+	}
+	if len(services) == 0 && strings.TrimSpace(a.config.deepgramKey) != "" {
+		services = append(services, gin.H{"name": "deepgram-" + strings.TrimSpace(a.config.deepgramModel), "capability": "transcription", "operation": "transcription", "configured": true})
+	}
+	return services
 }
 
 func uniqueStrings(values []string) []string {
@@ -99,6 +139,18 @@ func normalizeChannelCapabilities(values, allowed []string) ([]string, bool) {
 		}
 	}
 	return result, len(result) > 0 && len(selected) == 0
+}
+
+func normalizeDeepgramSettings(values map[string]any) (map[string]any, bool) {
+	language, _ := values["language"].(string)
+	language = strings.ToLower(strings.TrimSpace(language))
+	if language == "" {
+		language = "zh"
+	}
+	if language != "zh" && language != "en" && language != "multi" {
+		return nil, false
+	}
+	return map[string]any{"language": language}, true
 }
 
 func normalizeModelCapabilities(models []string, values map[string][]string, allowed []string) (map[string][]string, bool) {
@@ -134,7 +186,7 @@ func (a *app) listAdminChannels(c *gin.Context) {
 	if _, ok := a.requireAdmin(c); !ok {
 		return
 	}
-	rows, err := a.db.Query(c, "SELECT id, name, channel_type, protocol, base_url, models, capabilities, model_capabilities, priority, weight, enabled, created_at, updated_at FROM platform_channels ORDER BY priority DESC, created_at DESC")
+	rows, err := a.db.Query(c, "SELECT id, name, channel_type, protocol, base_url, models, capabilities, model_capabilities, settings, priority, weight, enabled, created_at, updated_at FROM platform_channels ORDER BY priority DESC, created_at DESC")
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "渠道读取失败")
 		return
@@ -145,15 +197,18 @@ func (a *app) listAdminChannels(c *gin.Context) {
 		var id, name, channelType, protocol, baseURL string
 		var models, capabilities []string
 		var raw []byte
+		var settings []byte
 		var priority, weight int
 		var enabled bool
 		var createdAt, updatedAt time.Time
-		if rows.Scan(&id, &name, &channelType, &protocol, &baseURL, &models, &capabilities, &raw, &priority, &weight, &enabled, &createdAt, &updatedAt) != nil {
+		if rows.Scan(&id, &name, &channelType, &protocol, &baseURL, &models, &capabilities, &raw, &settings, &priority, &weight, &enabled, &createdAt, &updatedAt) != nil {
 			continue
 		}
 		modelCapabilities := map[string][]string{}
 		_ = json.Unmarshal(raw, &modelCapabilities)
-		items = append(items, gin.H{"id": id, "name": name, "channelType": channelType, "protocol": protocol, "baseUrl": baseURL, "models": models, "capabilities": capabilities, "modelCapabilities": modelCapabilities, "priority": priority, "weight": weight, "enabled": enabled, "createdAt": createdAt, "updatedAt": updatedAt})
+		channelSettings := map[string]any{}
+		_ = json.Unmarshal(settings, &channelSettings)
+		items = append(items, gin.H{"id": id, "name": name, "channelType": channelType, "protocol": protocol, "baseUrl": baseURL, "models": models, "capabilities": capabilities, "modelCapabilities": modelCapabilities, "settings": channelSettings, "priority": priority, "weight": weight, "enabled": enabled, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -177,6 +232,7 @@ func (a *app) createAdminChannel(c *gin.Context) {
 		APIKey            string              `json:"apiKey"`
 		Models            []string            `json:"models"`
 		ModelCapabilities map[string][]string `json:"modelCapabilities"`
+		Settings          map[string]any      `json:"settings"`
 		Priority          int                 `json:"priority"`
 		Weight            int                 `json:"weight"`
 		Enabled           *bool               `json:"enabled"`
@@ -195,9 +251,23 @@ func (a *app) createAdminChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "OpenAI / New API 兼容渠道的 Base URL 必须以 /v1 结尾")
 		return
 	}
-	if request.ModelCapabilities == nil {
+	if request.ModelCapabilities == nil && typeDefinition.Protocol != "deepgram" {
 		fail(c, http.StatusBadRequest, "请为每个模型设置实际能力")
 		return
+	}
+	if typeDefinition.Protocol == "deepgram" {
+		request.Models = uniqueStrings(request.Models)
+		if len(request.Models) == 0 {
+			request.Models = []string{"nova-3"}
+		}
+		if len(request.Models) != 1 {
+			fail(c, http.StatusBadRequest, "Deepgram 每个渠道只能配置一个转写模型")
+			return
+		}
+		request.ModelCapabilities = map[string][]string{}
+		for _, model := range request.Models {
+			request.ModelCapabilities[model] = []string{"transcription"}
+		}
 	}
 	modelCapabilities, modelCapabilitiesValid := normalizeModelCapabilities(request.Models, request.ModelCapabilities, typeDefinition.Capabilities)
 	if !modelCapabilitiesValid {
@@ -206,13 +276,16 @@ func (a *app) createAdminChannel(c *gin.Context) {
 	}
 	request.ModelCapabilities = modelCapabilities
 	capabilities := deriveChannelCapabilities(modelCapabilities, typeDefinition.Capabilities)
-	if strings.TrimSpace(request.Name) == "" || !validChannelBaseURL(request.BaseURL) || strings.TrimSpace(request.APIKey) == "" || len(request.Models) == 0 || request.Priority < 0 || request.Priority > 1000 || request.Weight < 1 || request.Weight > 1000 {
+	if strings.TrimSpace(request.Name) == "" || !validChannelBaseURL(request.BaseURL) || (typeDefinition.Protocol != "deepgram" && strings.TrimSpace(request.APIKey) == "") || len(request.Models) == 0 || request.Priority < 0 || request.Priority > 1000 || request.Weight < 1 || request.Weight > 1000 {
 		fail(c, http.StatusBadRequest, "请填写完整渠道信息")
 		return
 	}
 	enabled := true
 	if request.Enabled != nil {
 		enabled = *request.Enabled
+	}
+	if typeDefinition.Protocol == "deepgram" && strings.TrimSpace(request.APIKey) == "" {
+		enabled = false
 	}
 	id, err := randomUUID()
 	if err != nil {
@@ -230,21 +303,35 @@ func (a *app) createAdminChannel(c *gin.Context) {
 		return
 	}
 	defer func() { _ = tx.Rollback(c) }()
-	var protocolConflict bool
-	if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM platform_channels WHERE protocol<>$1 AND models && $2::text[])", typeDefinition.Protocol, request.Models).Scan(&protocolConflict); err != nil {
-		fail(c, 500, "渠道协议检查失败")
-		return
+	settings := request.Settings
+	if settings == nil {
+		settings = map[string]any{}
 	}
-	if protocolConflict {
-		fail(c, http.StatusConflict, "同名模型的多个渠道必须使用相同协议")
-		return
+	if typeDefinition.Protocol == "deepgram" {
+		var valid bool
+		settings, valid = normalizeDeepgramSettings(settings)
+		if !valid {
+			fail(c, http.StatusBadRequest, "Deepgram 转写语言无效")
+			return
+		}
+		if enabled {
+			var modelConflict bool
+			if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM platform_channels WHERE id<>$1 AND enabled=TRUE AND protocol='deepgram' AND NOT (cardinality(models)=1 AND models[1]=$2))", id, request.Models[0]).Scan(&modelConflict); err != nil {
+				fail(c, http.StatusInternalServerError, "Deepgram 模型检查失败")
+				return
+			}
+			if modelConflict {
+				fail(c, http.StatusConflict, "启用的 Deepgram 渠道必须使用同一个转写模型")
+				return
+			}
+		}
 	}
-	_, err = tx.Exec(c, "INSERT INTO platform_channels (id, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, priority, weight, enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)", id, strings.TrimSpace(request.Name), request.ChannelType, typeDefinition.Protocol, strings.TrimRight(strings.TrimSpace(request.BaseURL), "/"), encrypted, request.Models, capabilities, request.ModelCapabilities, request.Priority, request.Weight, enabled)
+	_, err = tx.Exec(c, "INSERT INTO platform_channels (id, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight, enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)", id, strings.TrimSpace(request.Name), request.ChannelType, typeDefinition.Protocol, strings.TrimRight(strings.TrimSpace(request.BaseURL), "/"), encrypted, request.Models, capabilities, request.ModelCapabilities, settings, request.Priority, request.Weight, enabled)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "渠道创建失败")
 		return
 	}
-	if err := writeAdminAudit(c, tx, admin.ID, "channel.create", "platform_channel", id, map[string]any{"name": strings.TrimSpace(request.Name), "channelType": request.ChannelType, "protocol": typeDefinition.Protocol, "baseUrl": strings.TrimRight(strings.TrimSpace(request.BaseURL), "/"), "models": request.Models, "capabilities": capabilities, "priority": request.Priority, "weight": request.Weight, "enabled": enabled}); err != nil {
+	if err := writeAdminAudit(c, tx, admin.ID, "channel.create", "platform_channel", id, map[string]any{"name": strings.TrimSpace(request.Name), "channelType": request.ChannelType, "protocol": typeDefinition.Protocol, "baseUrl": strings.TrimRight(strings.TrimSpace(request.BaseURL), "/"), "models": request.Models, "capabilities": capabilities, "settings": settings, "priority": request.Priority, "weight": request.Weight, "enabled": enabled}); err != nil {
 		fail(c, 500, "渠道日志创建失败")
 		return
 	}
@@ -267,6 +354,7 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 		APIKey            *string              `json:"apiKey"`
 		Models            *[]string            `json:"models"`
 		ModelCapabilities *map[string][]string `json:"modelCapabilities"`
+		Settings          *map[string]any      `json:"settings"`
 		Priority          *int                 `json:"priority"`
 		Weight            *int                 `json:"weight"`
 		Enabled           *bool                `json:"enabled"`
@@ -298,10 +386,6 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 			return
 		}
 		request.Models = &values
-		if request.ModelCapabilities == nil {
-			fail(c, 400, "请为每个模型设置实际能力")
-			return
-		}
 	}
 	if request.Priority != nil && (*request.Priority < 0 || *request.Priority > 1000) {
 		fail(c, 400, "优先级需在 0-1000 之间")
@@ -311,18 +395,20 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 		fail(c, 400, "权重需在 1-1000 之间")
 		return
 	}
-	var currentName, currentType, currentProtocol, currentBaseURL string
+	var currentName, currentType, currentProtocol, currentBaseURL, currentEncryptedKey string
 	var currentModels, currentCapabilities []string
-	var currentModelCapabilitiesRaw []byte
+	var currentModelCapabilitiesRaw, currentSettingsRaw []byte
 	var currentPriority, currentWeight int
 	var currentEnabled bool
-	if err := a.db.QueryRow(c, "SELECT name, channel_type, protocol, base_url, models, capabilities, model_capabilities, priority, weight, enabled FROM platform_channels WHERE id = $1", c.Param("id")).Scan(&currentName, &currentType, &currentProtocol, &currentBaseURL, &currentModels, &currentCapabilities, &currentModelCapabilitiesRaw, &currentPriority, &currentWeight, &currentEnabled); err != nil {
+	if err := a.db.QueryRow(c, "SELECT name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight, enabled FROM platform_channels WHERE id = $1", c.Param("id")).Scan(&currentName, &currentType, &currentProtocol, &currentBaseURL, &currentEncryptedKey, &currentModels, &currentCapabilities, &currentModelCapabilitiesRaw, &currentSettingsRaw, &currentPriority, &currentWeight, &currentEnabled); err != nil {
 		fail(c, 404, "渠道不存在")
 		return
 	}
 	currentModelCapabilities := map[string][]string{}
 	_ = json.Unmarshal(currentModelCapabilitiesRaw, &currentModelCapabilities)
-	before := gin.H{"name": currentName, "channelType": currentType, "protocol": currentProtocol, "baseUrl": currentBaseURL, "models": currentModels, "capabilities": currentCapabilities, "modelCapabilities": currentModelCapabilities, "priority": currentPriority, "weight": currentWeight, "enabled": currentEnabled}
+	currentSettings := map[string]any{}
+	_ = json.Unmarshal(currentSettingsRaw, &currentSettings)
+	before := gin.H{"name": currentName, "channelType": currentType, "protocol": currentProtocol, "baseUrl": currentBaseURL, "models": currentModels, "capabilities": currentCapabilities, "modelCapabilities": currentModelCapabilities, "settings": currentSettings, "priority": currentPriority, "weight": currentWeight, "enabled": currentEnabled}
 	effectiveType := currentType
 	if request.ChannelType != nil {
 		effectiveType = *request.ChannelType
@@ -348,11 +434,21 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 	if request.Models != nil {
 		effectiveModels = *request.Models
 	}
+	if definition.Protocol == "deepgram" && len(effectiveModels) != 1 {
+		fail(c, http.StatusBadRequest, "Deepgram 每个渠道只能配置一个转写模型")
+		return
+	}
 	effectiveModelCapabilities := currentModelCapabilities
 	if request.ModelCapabilities != nil {
 		effectiveModelCapabilities = *request.ModelCapabilities
 	}
 	var capabilities []string
+	if definition.Protocol == "deepgram" {
+		effectiveModelCapabilities = map[string][]string{}
+		for _, model := range effectiveModels {
+			effectiveModelCapabilities[model] = []string{"transcription"}
+		}
+	}
 	if normalized, valid := normalizeModelCapabilities(effectiveModels, effectiveModelCapabilities, definition.Capabilities); valid {
 		request.ModelCapabilities = &normalized
 		capabilities = deriveChannelCapabilities(normalized, definition.Capabilities)
@@ -385,17 +481,8 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 			}
 			models = &currentModels
 		}
-		var protocolConflict bool
-		if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM platform_channels WHERE id<>$1 AND protocol<>$2 AND models && $3::text[])", c.Param("id"), definition.Protocol, *models).Scan(&protocolConflict); err != nil {
-			fail(c, 500, "渠道协议检查失败")
-			return
-		}
-		if protocolConflict {
-			fail(c, http.StatusConflict, "同名模型的多个渠道必须使用相同协议")
-			return
-		}
 	}
-	connectionChanged := request.ChannelType != nil && *request.ChannelType != currentType || request.BaseURL != nil && *request.BaseURL != currentBaseURL || encrypted != ""
+	connectionChanged := request.ChannelType != nil && *request.ChannelType != currentType || request.BaseURL != nil && *request.BaseURL != currentBaseURL || request.Settings != nil || encrypted != ""
 	if connectionChanged {
 		var hasActiveOrders bool
 		if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM generation_orders WHERE channel_id=$1 AND status IN ('reserved','processing','submitted'))", c.Param("id")).Scan(&hasActiveOrders); err != nil {
@@ -407,23 +494,59 @@ func (a *app) updateAdminChannel(c *gin.Context) {
 			return
 		}
 	}
-	result, err := tx.Exec(c, "UPDATE platform_channels SET name=COALESCE($1,name), channel_type=COALESCE($2,channel_type), protocol=COALESCE($3,protocol), base_url=COALESCE($4,base_url), api_key_encrypted=CASE WHEN $5='' THEN api_key_encrypted ELSE $5 END, models=COALESCE($6,models), capabilities=$7, model_capabilities=COALESCE($8,model_capabilities), priority=COALESCE($9,priority), weight=COALESCE($10,weight), enabled=COALESCE($11,enabled), updated_at=NOW() WHERE id=$12", request.Name, request.ChannelType, protocol, request.BaseURL, encrypted, request.Models, capabilities, request.ModelCapabilities, request.Priority, request.Weight, request.Enabled, c.Param("id"))
+	settings := currentSettings
+	if request.Settings != nil {
+		settings = *request.Settings
+	}
+	if definition.Protocol == "deepgram" {
+		var valid bool
+		settings, valid = normalizeDeepgramSettings(settings)
+		if !valid {
+			fail(c, http.StatusBadRequest, "Deepgram 转写语言无效")
+			return
+		}
+		if request.Enabled != nil && *request.Enabled && encrypted == "" {
+			key, decryptErr := a.decryptChannelKey(currentEncryptedKey)
+			if decryptErr != nil || strings.TrimSpace(key) == "" {
+				fail(c, http.StatusBadRequest, "请先填写 Deepgram API Key 再启用渠道")
+				return
+			}
+		}
+		effectiveEnabled := currentEnabled
+		if request.Enabled != nil {
+			effectiveEnabled = *request.Enabled
+		}
+		if effectiveEnabled {
+			var modelConflict bool
+			if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM platform_channels WHERE id<>$1 AND enabled=TRUE AND protocol='deepgram' AND NOT (cardinality(models)=1 AND models[1]=$2))", c.Param("id"), effectiveModels[0]).Scan(&modelConflict); err != nil {
+				fail(c, http.StatusInternalServerError, "Deepgram 模型检查失败")
+				return
+			}
+			if modelConflict {
+				fail(c, http.StatusConflict, "启用的 Deepgram 渠道必须使用同一个转写模型")
+				return
+			}
+		}
+	}
+	result, err := tx.Exec(c, "UPDATE platform_channels SET name=COALESCE($1,name), channel_type=COALESCE($2,channel_type), protocol=COALESCE($3,protocol), base_url=COALESCE($4,base_url), api_key_encrypted=CASE WHEN $5='' THEN api_key_encrypted ELSE $5 END, models=COALESCE($6,models), capabilities=$7, model_capabilities=COALESCE($8,model_capabilities), settings=$9, priority=COALESCE($10,priority), weight=COALESCE($11,weight), enabled=COALESCE($12,enabled), updated_at=NOW() WHERE id=$13", request.Name, request.ChannelType, protocol, request.BaseURL, encrypted, request.Models, capabilities, request.ModelCapabilities, settings, request.Priority, request.Weight, request.Enabled, c.Param("id"))
 	if err != nil || result.RowsAffected() == 0 {
 		fail(c, 404, "渠道不存在")
 		return
 	}
 	var afterName, afterType, afterProtocol, afterBaseURL string
 	var afterModels, afterCapabilities []string
-	var afterModelCapabilitiesRaw []byte
+	var afterModelCapabilitiesRaw, afterSettingsRaw []byte
 	var afterPriority, afterWeight int
 	var afterEnabled bool
-	if err := tx.QueryRow(c, "SELECT name, channel_type, protocol, base_url, models, capabilities, model_capabilities, priority, weight, enabled FROM platform_channels WHERE id = $1", c.Param("id")).Scan(&afterName, &afterType, &afterProtocol, &afterBaseURL, &afterModels, &afterCapabilities, &afterModelCapabilitiesRaw, &afterPriority, &afterWeight, &afterEnabled); err != nil {
+	if err := tx.QueryRow(c, "SELECT name, channel_type, protocol, base_url, models, capabilities, model_capabilities, settings, priority, weight, enabled FROM platform_channels WHERE id = $1", c.Param("id")).Scan(&afterName, &afterType, &afterProtocol, &afterBaseURL, &afterModels, &afterCapabilities, &afterModelCapabilitiesRaw, &afterSettingsRaw, &afterPriority, &afterWeight, &afterEnabled); err != nil {
 		fail(c, 500, "渠道读取失败")
 		return
 	}
 	afterModelCapabilities := map[string][]string{}
 	_ = json.Unmarshal(afterModelCapabilitiesRaw, &afterModelCapabilities)
-	after := gin.H{"name": afterName, "channelType": afterType, "protocol": afterProtocol, "baseUrl": afterBaseURL, "models": afterModels, "capabilities": afterCapabilities, "modelCapabilities": afterModelCapabilities, "priority": afterPriority, "weight": afterWeight, "enabled": afterEnabled}
+	afterSettings := map[string]any{}
+	_ = json.Unmarshal(afterSettingsRaw, &afterSettings)
+	after := gin.H{"name": afterName, "channelType": afterType, "protocol": afterProtocol, "baseUrl": afterBaseURL, "models": afterModels, "capabilities": afterCapabilities, "modelCapabilities": afterModelCapabilities, "settings": afterSettings, "priority": afterPriority, "weight": afterWeight, "enabled": afterEnabled}
 	if err := writeAdminAudit(c, tx, admin.ID, "channel.update", "platform_channel", c.Param("id"), map[string]any{"before": before, "after": after, "apiKeyChanged": encrypted != ""}); err != nil {
 		fail(c, 500, "渠道日志创建失败")
 		return
@@ -453,15 +576,6 @@ func (a *app) deleteAdminChannel(c *gin.Context) {
 	}
 	if hasActiveOrders {
 		fail(c, http.StatusConflict, "该渠道仍有进行中的生成任务，暂不能删除")
-		return
-	}
-	var hasHistory bool
-	if err := tx.QueryRow(c, "SELECT EXISTS (SELECT 1 FROM generation_orders WHERE channel_id=$1)", c.Param("id")).Scan(&hasHistory); err != nil {
-		fail(c, 500, "渠道历史检查失败")
-		return
-	}
-	if hasHistory {
-		fail(c, http.StatusConflict, "该渠道已有历史生成订单，请停用而不要删除")
 		return
 	}
 	var name, channelType, protocol, baseURL string
@@ -586,27 +700,31 @@ func (a *app) encryptChannelKey(value string) (string, error) {
 }
 
 func (a *app) findPlatformChannel(ctx context.Context, model, capability string) (platformChannel, bool) {
-	channels := a.findPlatformChannels(ctx, model, capability)
+	channels := a.findPlatformChannels(ctx, model, capability, "")
 	if len(channels) == 0 {
 		return platformChannel{}, false
 	}
 	return channels[0], true
 }
 
-func (a *app) findPlatformChannels(ctx context.Context, model, capability string) []platformChannel {
+func (a *app) findPlatformChannels(ctx context.Context, model, capability, protocol string) []platformChannel {
 	candidates := make([]platformChannel, 0)
 	seen := map[string]bool{}
-	rows, err := a.db.Query(ctx, "SELECT id::text, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, priority, weight FROM platform_channels WHERE enabled=TRUE AND $1 = ANY(models)", model)
+	rows, err := a.db.Query(ctx, "SELECT id::text, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight FROM platform_channels WHERE enabled=TRUE AND protocol<>'deepgram' AND $1 = ANY(models)", model)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var channel platformChannel
 			var encrypted string
-			var raw []byte
-			if rows.Scan(&channel.ID, &channel.Name, &channel.Type, &channel.Protocol, &channel.BaseURL, &encrypted, &channel.Models, &channel.Capabilities, &raw, &channel.Priority, &channel.Weight) != nil {
+			var raw, settings []byte
+			if rows.Scan(&channel.ID, &channel.Name, &channel.Type, &channel.Protocol, &channel.BaseURL, &encrypted, &channel.Models, &channel.Capabilities, &raw, &settings, &channel.Priority, &channel.Weight) != nil {
+				continue
+			}
+			if protocol != "" && channel.Protocol != protocol {
 				continue
 			}
 			_ = json.Unmarshal(raw, &channel.ModelCapabilities)
+			_ = json.Unmarshal(settings, &channel.Settings)
 			if !containsString(channel.ModelCapabilities[model], capability) {
 				continue
 			}
@@ -620,7 +738,7 @@ func (a *app) findPlatformChannels(ctx context.Context, model, capability string
 		}
 	}
 	for _, channel := range a.config.channels {
-		if !seen[channel.ID] && containsString(channel.Models, model) && containsString(channel.ModelCapabilities[model], capability) {
+		if !seen[channel.ID] && (protocol == "" || channel.Protocol == protocol) && containsString(channel.Models, model) && containsString(channel.ModelCapabilities[model], capability) {
 			candidates = append(candidates, channel)
 		}
 	}
@@ -630,10 +748,11 @@ func (a *app) findPlatformChannels(ctx context.Context, model, capability string
 func (a *app) findPlatformChannelByID(ctx context.Context, id string) (platformChannel, bool) {
 	var channel platformChannel
 	var encrypted string
-	var raw []byte
-	err := a.db.QueryRow(ctx, "SELECT id::text, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, priority, weight FROM platform_channels WHERE id::text=$1", id).Scan(&channel.ID, &channel.Name, &channel.Type, &channel.Protocol, &channel.BaseURL, &encrypted, &channel.Models, &channel.Capabilities, &raw, &channel.Priority, &channel.Weight)
+	var raw, settings []byte
+	err := a.db.QueryRow(ctx, "SELECT id::text, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight FROM platform_channels WHERE id::text=$1", id).Scan(&channel.ID, &channel.Name, &channel.Type, &channel.Protocol, &channel.BaseURL, &encrypted, &channel.Models, &channel.Capabilities, &raw, &settings, &channel.Priority, &channel.Weight)
 	if err == nil {
 		_ = json.Unmarshal(raw, &channel.ModelCapabilities)
+		_ = json.Unmarshal(settings, &channel.Settings)
 		key, decryptErr := a.decryptChannelKey(encrypted)
 		if decryptErr != nil {
 			return platformChannel{}, false
@@ -647,6 +766,82 @@ func (a *app) findPlatformChannelByID(ctx context.Context, id string) (platformC
 		}
 	}
 	return platformChannel{}, false
+}
+
+func (a *app) ensureDefaultDeepgramChannel(ctx context.Context) error {
+	model := normalizeModelName(a.config.deepgramModel)
+	if model == "" {
+		model = "nova-3"
+	}
+	settings, valid := normalizeDeepgramSettings(map[string]any{"language": a.config.deepgramLanguage})
+	if !valid {
+		settings = map[string]any{"language": "zh"}
+	}
+	rows, err := a.db.Query(ctx, "SELECT id::text, base_url, api_key_encrypted, models, settings FROM platform_channels WHERE channel_type='deepgram'")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := false
+	for rows.Next() {
+		seen = true
+		var id, baseURL, encrypted string
+		var models []string
+		var rawSettings []byte
+		if rows.Scan(&id, &baseURL, &encrypted, &models, &rawSettings) != nil {
+			continue
+		}
+		updatedBaseURL := strings.TrimSpace(baseURL)
+		if updatedBaseURL == "" {
+			updatedBaseURL = "https://api.deepgram.com/v1"
+		} else if !strings.Contains(updatedBaseURL, "/v1") {
+			updatedBaseURL = strings.TrimRight(updatedBaseURL, "/") + "/v1"
+		}
+		updatedModels := append([]string(nil), models...)
+		if len(updatedModels) != 1 || strings.TrimSpace(updatedModels[0]) == "" {
+			updatedModels = []string{model}
+		}
+		mergedSettings := map[string]any{}
+		_ = json.Unmarshal(rawSettings, &mergedSettings)
+		for key, value := range settings {
+			if mergedSettings[key] == nil || mergedSettings[key] == "" {
+				mergedSettings[key] = value
+			}
+		}
+		encodedSettings, _ := json.Marshal(mergedSettings)
+		keyValue, decryptErr := a.decryptChannelKey(encrypted)
+		if decryptErr != nil {
+			keyValue = ""
+		}
+		if strings.TrimSpace(keyValue) == "" && strings.TrimSpace(a.config.deepgramKey) != "" {
+			keyValue = strings.TrimSpace(a.config.deepgramKey)
+		}
+		updatedEncrypted := encrypted
+		if keyValue != "" {
+			updatedEncrypted, err = a.encryptChannelKey(keyValue)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err = a.db.Exec(ctx, `UPDATE platform_channels
+			SET name='Deepgram 语音转写', protocol='deepgram', base_url=$2, api_key_encrypted=$3, models=$4, capabilities=ARRAY['transcription']::text[], model_capabilities=$5, settings=$6, enabled=COALESCE(enabled, FALSE)
+			WHERE id::text=$1`, id, updatedBaseURL, updatedEncrypted, updatedModels, map[string][]string{updatedModels[0]: {"transcription"}}, encodedSettings); err != nil {
+			return err
+		}
+	}
+	if seen {
+		return rows.Err()
+	}
+	key := strings.TrimSpace(a.config.deepgramKey)
+	encrypted, err := a.encryptChannelKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = a.db.Exec(ctx, `INSERT INTO platform_channels
+		(id, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight, enabled)
+		VALUES ($1,'Deepgram 语音转写','deepgram','deepgram','https://api.deepgram.com/v1',$2,$3,ARRAY['transcription']::text[],$4,$5,0,1,$6)
+		ON CONFLICT (id) DO NOTHING`, deepgramChannelID, encrypted, []string{model}, map[string][]string{model: {"transcription"}}, settings, key != "")
+	return err
 }
 
 func weightedChannelOrder(channels []platformChannel) []platformChannel {

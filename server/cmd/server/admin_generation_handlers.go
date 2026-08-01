@@ -64,7 +64,7 @@ func (a *app) listAdminGenerationOrders(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "\u8bfb\u53d6\u6d88\u8d39\u65e5\u5fd7\u5931\u8d25")
 			return
 		}
-		items = append(items, gin.H{"id": id, "userId": userID, "username": username, "displayName": displayName, "capability": orderCapability, "model": orderModel, "credits": credits, "status": orderStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, gin.H{"id": id, "userId": userID, "username": username, "displayName": displayName, "capability": orderCapability, "model": orderModel, "credits": displayCredit(credits), "status": orderStatus, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "\u8bfb\u53d6\u6d88\u8d39\u65e5\u5fd7\u5931\u8d25")

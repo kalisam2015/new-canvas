@@ -21,12 +21,15 @@ import (
 var migration string
 
 type config struct {
-	databaseURL  string
-	cookieName   string
-	cookieSecure bool
-	sessionTTL   time.Duration
-	channels     []platformChannel
-	channelKey   []byte
+	databaseURL      string
+	cookieName       string
+	cookieSecure     bool
+	sessionTTL       time.Duration
+	channels         []platformChannel
+	channelKey       []byte
+	deepgramKey      string
+	deepgramModel    string
+	deepgramLanguage string
 }
 
 type platformChannel struct {
@@ -39,6 +42,7 @@ type platformChannel struct {
 	Models            []string            `json:"models"`
 	Capabilities      []string            `json:"capabilities"`
 	ModelCapabilities map[string][]string `json:"modelCapabilities"`
+	Settings          map[string]any      `json:"settings"`
 	Priority          int                 `json:"priority"`
 	Weight            int                 `json:"weight"`
 }
@@ -60,6 +64,7 @@ type generationRequestMeta struct {
 type pricingRule struct {
 	ID          string
 	Model       string
+	Operation   string
 	Priority    int
 	BillingMode string
 	Credits     int64
@@ -104,6 +109,9 @@ func main() {
 	}
 
 	app := &app{config: config, db: db, authLimiter: newAuthRateLimiter()}
+	if err := app.ensureDefaultDeepgramChannel(context.Background()); err != nil {
+		panic(err)
+	}
 	go app.recoverExpiredGenerations(context.Background())
 	if err := app.router().Run(":8080"); err != nil {
 		panic(err)
@@ -164,7 +172,7 @@ func loadConfig() (config, error) {
 			channel.ID = strings.TrimSpace(channel.ID)
 			channel.Protocol = strings.TrimSpace(channel.Protocol)
 			channel.BaseURL = strings.TrimRight(strings.TrimSpace(channel.BaseURL), "/")
-			if channel.ID == "" || (channel.Protocol != "openai" && channel.Protocol != "gemini") || channel.BaseURL == "" || channel.APIKey == "" {
+			if channel.ID == "" || (channel.Protocol != "openai" && channel.Protocol != "gemini" && channel.Protocol != "seedance" && channel.Protocol != "ark") || channel.BaseURL == "" || channel.APIKey == "" {
 				return config{}, errors.New("PLATFORM_CHANNELS contains an invalid channel")
 			}
 			if channel.Priority < 0 || channel.Priority > 1000 || channel.Weight < 0 || channel.Weight > 1000 {
@@ -175,7 +183,10 @@ func loadConfig() (config, error) {
 			}
 			allowedCapabilities := []string{"text", "image"}
 			if channel.Protocol == "openai" {
-				allowedCapabilities = []string{"text", "image", "audio", "video"}
+				allowedCapabilities = []string{"text", "video-analysis", "image", "audio", "video"}
+			}
+			if channel.Protocol == "seedance" || channel.Protocol == "ark" {
+				allowedCapabilities = []string{"video"}
 			}
 			if _, err := url.ParseRequestURI(channel.BaseURL); err != nil {
 				return config{}, errors.New("PLATFORM_CHANNELS contains an invalid baseUrl")
@@ -204,7 +215,17 @@ func loadConfig() (config, error) {
 	}
 	keySource := valueOr("CHANNEL_ENCRYPTION_KEY", databaseURL)
 	keyHash := sha256.Sum256([]byte(keySource))
-	return config{databaseURL: databaseURL, cookieName: valueOr("SESSION_COOKIE_NAME", "new_canvas_session"), cookieSecure: secure, sessionTTL: time.Duration(days) * 24 * time.Hour, channels: channels, channelKey: keyHash[:]}, nil
+	return config{
+		databaseURL: databaseURL,
+		cookieName: valueOr("SESSION_COOKIE_NAME", "new_canvas_session"),
+		cookieSecure: secure,
+		sessionTTL: time.Duration(days) * 24 * time.Hour,
+		channels: channels,
+		channelKey: keyHash[:],
+		deepgramKey:      strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY")),
+		deepgramModel:    valueOr("DEEPGRAM_MODEL", "nova-3"),
+		deepgramLanguage: valueOr("DEEPGRAM_LANGUAGE", "zh"),
+	}, nil
 }
 
 func valueOr(key, fallback string) string {

@@ -45,7 +45,9 @@ export function deactivatePlugin(pluginId: string) {
 }
 
 async function fetchPluginSource(url: string) {
-    const response = await fetch(url);
+    const parsed = new URL(url, window.location.href);
+    if (parsed.origin !== window.location.origin) throw new Error("仅允许安装当前站点托管的插件");
+    const response = await fetch(parsed.href);
     if (!response.ok) throw new Error(`下载失败 (HTTP ${response.status})`);
     return response.text();
 }

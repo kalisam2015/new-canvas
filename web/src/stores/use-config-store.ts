@@ -4,13 +4,17 @@ import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 import { usePlatformModelStore } from "@/stores/use-platform-model-store";
 
-export type ApiCallFormat = "openai" | "gemini";
-export type ModelCapability = "image" | "video" | "text" | "audio";
+export type ApiCallFormat = "openai" | "gemini" | "seedance" | "ark";
+export type AudioCallMode = "openai" | "volcengine-v3";
+export type ModelCapability = "image" | "video" | "text" | "audio" | "video-analysis";
+export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh";
 
 export type ChannelModel = {
     name: string;
     capability: ModelCapability;
     script?: string;
+    videoAnalysisScript?: string;
+    audioMode?: AudioCallMode;
 };
 
 export type ModelChannel = {
@@ -31,6 +35,7 @@ export type AiConfig = {
     model: string;
     imageModel: string;
     videoModel: string;
+    videoAnalysisModel: string;
     textModel: string;
     audioModel: string;
     audioVoice: string;
@@ -42,6 +47,7 @@ export type AiConfig = {
     videoGenerateAudio: string;
     videoWatermark: string;
     systemPrompt: string;
+    reasoningEffort: ReasoningEffort;
     models: string[];
     quality: string;
     size: string;
@@ -57,7 +63,7 @@ export type WebdavSyncConfig = {
     directory: string;
     lastSyncedAt: string;
 };
-export type ConfigTabKey = "channels" | "preferences" | "prompt-sources" | "webdav";
+export type ConfigTabKey = "preferences" | "prompt-sources" | "webdav";
 
 export const CONFIG_STORE_KEY = "infinite-canvas:ai_config_store";
 const CHANNEL_MODEL_SEPARATOR = "::";
@@ -87,6 +93,7 @@ export const defaultConfig: AiConfig = {
     model: "default::gpt-image-2",
     imageModel: "default::gpt-image-2",
     videoModel: "default::grok-imagine-video",
+    videoAnalysisModel: "",
     textModel: "default::gpt-5.5",
     audioModel: "default::gpt-4o-mini-tts",
     audioVoice: "alloy",
@@ -98,6 +105,7 @@ export const defaultConfig: AiConfig = {
     videoGenerateAudio: "true",
     videoWatermark: "false",
     systemPrompt: "",
+    reasoningEffort: "auto",
     models: ["default::gpt-image-2", "default::grok-imagine-video", "default::gpt-5.5", "default::gpt-4o-mini-tts"],
     quality: "auto",
     size: "1:1",
@@ -113,6 +121,10 @@ export const defaultWebdavSyncConfig: WebdavSyncConfig = {
     directory: "infinite-canvas",
     lastSyncedAt: "",
 };
+
+function configWithoutSecrets(config: AiConfig): AiConfig {
+    return { ...config, apiKey: "", channels: Array.isArray(config.channels) ? config.channels.map((channel) => ({ ...channel, apiKey: "" })) : [] };
+}
 
 type ConfigStore = {
     config: AiConfig;
@@ -155,18 +167,47 @@ export function modelCapabilityOf(config: AiConfig, value: string): ModelCapabil
 
 export function modelMatchesCapability(config: AiConfig, value: string, capability?: ModelCapability) {
     if (!capability) return true;
-    return modelCapabilityOf(config, value) === capability;
+    const model = findChannelModel(config, value)?.model;
+    if (!model) return false;
+    if (capability === "video-analysis") return model.capability === "video-analysis" || Boolean(model.videoAnalysisScript);
+    return model.capability === capability;
+}
+
+export function resolveModelForCapability(config: AiConfig, currentModel: string | undefined, capability: ModelCapability) {
+    const defaultModel = capability === "image" ? config.imageModel : capability === "video" ? config.videoModel : capability === "video-analysis" ? config.videoAnalysisModel : capability === "audio" ? config.audioModel : config.textModel;
+    const fallbackModel = capability === "image" ? defaultConfig.imageModel : capability === "video" ? defaultConfig.videoModel : capability === "video-analysis" ? defaultConfig.videoAnalysisModel : capability === "audio" ? defaultConfig.audioModel : defaultConfig.textModel;
+    if (config.channelMode === "remote") {
+        const models = usePlatformModelStore
+            .getState()
+            .items.filter((item) => item.capabilities.includes(capability));
+        const current = modelOptionName(currentModel || "");
+        if (current && models.some((item) => item.name === current)) return current;
+        const preferred = modelOptionName(defaultModel || "");
+        return models.find((item) => item.name === preferred)?.name || models[0]?.name || fallbackModel;
+    }
+    if (currentModel && modelMatchesCapability(config, currentModel, capability)) return currentModel;
+    if (defaultModel && modelMatchesCapability(config, defaultModel, capability)) return defaultModel;
+    return fallbackModel;
 }
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
     if (!capability) return config.models;
-    return config.channels.flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
+    return config.channels.flatMap((channel) => channel.models.filter((model) => capability === "video-analysis" ? model.capability === "video-analysis" || Boolean(model.videoAnalysisScript) : model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
 }
 
 /** The user script (if any) attached to a model; empty string means use the system default call. */
 export function resolveModelScript(config: AiConfig, value: string) {
     if (config.channelMode === "remote") return "";
     return findChannelModel(config, value)?.model.script?.trim() || "";
+}
+
+export function resolveAudioCallMode(config: AiConfig, value: string): AudioCallMode {
+    return findChannelModel(config, value)?.model.audioMode === "volcengine-v3" ? "volcengine-v3" : "openai";
+}
+
+export function resolveVideoAnalysisScript(config: AiConfig, value: string) {
+    const model = findChannelModel(config, value)?.model;
+    return model?.videoAnalysisScript?.trim() || (model?.capability === "video-analysis" ? model.script?.trim() || "" : "");
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
@@ -181,7 +222,7 @@ export const useConfigStore = create<ConfigStore>()(
             config: defaultConfig,
             webdav: defaultWebdavSyncConfig,
             isConfigOpen: false,
-            configTab: "channels",
+            configTab: "preferences",
             shouldPromptContinue: false,
             updateConfig: (key, value) =>
                 set((state) => ({
@@ -198,18 +239,18 @@ export const useConfigStore = create<ConfigStore>()(
                     },
                 })),
             isAiConfigReady: (config, model) => isAiConfigReady(config, model),
-            openConfigDialog: (shouldPromptContinue = false, configTab = "channels") => set({ isConfigOpen: true, shouldPromptContinue, configTab }),
+            openConfigDialog: (shouldPromptContinue = false, configTab = "preferences") => set({ isConfigOpen: true, shouldPromptContinue, configTab }),
             setConfigDialogOpen: (isConfigOpen) => set({ isConfigOpen }),
             clearPromptContinue: () => set({ shouldPromptContinue: false }),
         }),
         {
             name: CONFIG_STORE_KEY,
-            partialize: (state) => ({ config: state.config, webdav: state.webdav }),
+            partialize: (state) => ({ config: configWithoutSecrets(state.config), webdav: state.webdav }),
             merge: (persisted, current) => {
                 const persistedState = (persisted || {}) as Partial<ConfigStore>;
                 const persistedConfig = (persistedState.config || {}) as Partial<AiConfig>;
                 const persistedWebdav = (persistedState.webdav || {}) as Partial<WebdavSyncConfig>;
-                const config = { ...defaultConfig, ...persistedConfig };
+                const config = configWithoutSecrets({ ...defaultConfig, ...persistedConfig } as AiConfig);
                 if (!Array.isArray(persistedConfig.channels)) config.channels = [];
                 const channels = normalizeChannels(config);
                 const models = modelOptionsFromChannels(channels);
@@ -224,12 +265,14 @@ export const useConfigStore = create<ConfigStore>()(
                         models,
                         imageModel: normalizeModelOptionValue(config.imageModel || config.model, channels),
                         videoModel: normalizeModelOptionValue(config.videoModel, channels),
+                        videoAnalysisModel: normalizeModelOptionValue(config.videoAnalysisModel, channels),
                         textModel: normalizeModelOptionValue(config.textModel || config.model, channels),
                         audioModel: normalizeModelOptionValue(config.audioModel || defaultConfig.audioModel, channels),
                         audioVoice: config.audioVoice || defaultConfig.audioVoice,
                         audioFormat: config.audioFormat || defaultConfig.audioFormat,
                         audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
                         audioInstructions: config.audioInstructions || "",
+                        reasoningEffort: config.reasoningEffort || "auto",
                         videoSeconds: config.videoSeconds || "6",
                         vquality: config.vquality || "720",
                         videoGenerateAudio: config.videoGenerateAudio || "true",
@@ -257,7 +300,9 @@ export function normalizeChannelModels(models: Array<string | ChannelModel> | un
         seen.add(name);
         const capability = typeof item === "string" ? guessCapability(name) : item.capability || guessCapability(name);
         const script = typeof item === "string" ? undefined : item.script?.trim() || undefined;
-        result.push({ name, capability, script });
+        const videoAnalysisScript = typeof item === "string" ? undefined : item.videoAnalysisScript?.trim() || undefined;
+        const audioMode = typeof item === "string" || item.audioMode !== "volcengine-v3" ? undefined : item.audioMode;
+        result.push({ name, capability, script, videoAnalysisScript, audioMode });
     }
     return result;
 }
@@ -329,8 +374,8 @@ export function resolveModelChannel(config: AiConfig, value: string) {
 export function resolveModelRequestConfig(config: AiConfig, value: string) {
     const model = modelOptionName(value || config.model);
     const platformModel = usePlatformModelStore.getState().items.find((item) => item.name === model);
-    if (config.channelMode === "remote" && platformModel) {
-        return { ...config, model, baseUrl: "", apiKey: "", apiFormat: platformModel.protocol };
+    if (config.channelMode === "remote") {
+        return { ...config, model, baseUrl: "", apiKey: "", apiFormat: platformModel?.protocol || "openai" };
     }
     const channel = resolveModelChannel(config, value);
     return {
@@ -360,7 +405,7 @@ function normalizeChannels(config: AiConfig) {
                 baseUrl: config.baseUrl || defaultConfig.baseUrl,
                 apiKey: config.apiKey || "",
                 apiFormat: config.apiFormat || defaultConfig.apiFormat,
-                models: normalizeChannelModels([config.model, config.imageModel, config.videoModel, config.textModel, config.audioModel].map(modelOptionName)),
+                models: normalizeChannelModels([config.model, config.imageModel, config.videoModel, config.videoAnalysisModel, config.textModel, config.audioModel].map(modelOptionName)),
             }),
         );
     }
@@ -368,22 +413,26 @@ function normalizeChannels(config: AiConfig) {
 }
 
 export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
-    return apiFormat === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
+	if (apiFormat === "seedance" || apiFormat === "ark") return "https://ark.cn-beijing.volces.com/api/v3";
+	return apiFormat === "gemini" ? GEMINI_BASE_URL : OPENAI_BASE_URL;
 }
 
 function normalizeApiFormat(apiFormat: unknown): ApiCallFormat {
-    return apiFormat === "gemini" ? "gemini" : "openai";
+	return apiFormat === "gemini" || apiFormat === "seedance" || apiFormat === "ark" ? apiFormat : "openai";
 }
 
 function uniqueModelOptions(models: string[]) {
     return Array.from(new Set((models || []).map((model) => model.trim()).filter(Boolean)));
 }
 
-export function buildApiUrl(baseUrl: string, path: string) {
+export function buildApiUrl(baseUrl: string, path: string, apiFormat: ApiCallFormat = "openai") {
     let normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
     normalizedBaseUrl = normalizeArkPlanBaseUrl(normalizedBaseUrl);
     const lowerBaseUrl = normalizedBaseUrl.toLowerCase();
-    const apiBaseUrl = lowerBaseUrl.endsWith("/v1") || lowerBaseUrl.endsWith("/api/v3") || lowerBaseUrl.endsWith("/api/plan/v3") ? normalizedBaseUrl : `${normalizedBaseUrl}/v1`;
+	const currentVersionPath = ["/api/v3", "/v1beta", "/v1"].find((value) => lowerBaseUrl.endsWith(value));
+    const baseRoot = currentVersionPath ? normalizedBaseUrl.slice(0, -currentVersionPath.length) : normalizedBaseUrl;
+	const versionPath = apiFormat === "seedance" || apiFormat === "ark" ? "/api/v3" : apiFormat === "gemini" ? "/v1beta" : "/v1";
+    const apiBaseUrl = `${baseRoot}${versionPath}`;
     return `${apiBaseUrl}${path}`;
 }
 

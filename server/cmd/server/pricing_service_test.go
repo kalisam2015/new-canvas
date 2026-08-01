@@ -49,6 +49,27 @@ func TestCalculatePricing(t *testing.T) {
 	}
 }
 
+func TestCreditPrecision(t *testing.T) {
+	stored, ok := parseCredit(1.5)
+	if !ok || stored != 15 || displayCredit(stored) != 1.5 {
+		t.Fatalf("1.5 points stored=%d ok=%v displayed=%v", stored, ok, displayCredit(stored))
+	}
+	if _, ok := parseCredit(1.55); ok {
+		t.Fatal("credits with more than one decimal place should be rejected")
+	}
+}
+
+func TestGeneratedAudioPricingByEstimatedDuration(t *testing.T) {
+	rule := pricingRule{Operation: "generate", BillingMode: "per_second", UnitCredits: 10, Conditions: map[string]any{"charsPerSecond": float64(5)}}
+	if got := calculatePricing(rule, generationRequestMeta{InputChars: 11}); got != 30 {
+		t.Fatalf("generated audio credits=%d, want 30 internal units for 3 estimated seconds", got)
+	}
+	rule.Operation = "transcription"
+	if got := calculatePricing(rule, generationRequestMeta{InputChars: 100, Duration: 7}); got != 70 {
+		t.Fatalf("transcription credits=%d, want 70 internal units from actual duration", got)
+	}
+}
+
 func TestWildcardModelPriority(t *testing.T) {
 	if score, ok := pricingModelScore("gpt-image-2", "gpt-image-2"); !ok || score != 1000 {
 		t.Fatalf("exact score=%d ok=%v", score, ok)
@@ -61,18 +82,31 @@ func TestWildcardModelPriority(t *testing.T) {
 	}
 }
 
+func TestPricingRuleScopesConflict(t *testing.T) {
+	if !pricingRuleScopesConflict("*", "*", map[string]any{}, "*", "generate", map[string]any{}) {
+		t.Fatal("unlimited operation must conflict with an overlapping concrete operation")
+	}
+	if !pricingRuleScopesConflict("*", "generate", map[string]any{}, "gpt-image-2", "generate", map[string]any{}) {
+		t.Fatal("overlapping unlimited and concrete model rules must conflict")
+	}
+	if !pricingRuleScopesConflict("*", "generate", map[string]any{}, "*", "generate", map[string]any{}) {
+		t.Fatal("identical scopes must conflict")
+	}
+	if pricingRuleScopesConflict("*", "generate", map[string]any{}, "*", "edit", map[string]any{}) {
+		t.Fatal("different concrete operations do not overlap")
+	}
+}
+
 func TestVideoPricingTierMatch(t *testing.T) {
 	tiers := []videoPricingTier{
-		{Credits: 8},
-		{Duration: 6, Resolution: "720p", Credits: 20},
-		{Duration: 10, Resolution: "480p", Credits: 16},
+		{Resolution: "720p", Credits: 20},
+		{Resolution: "1080p", Credits: 40},
 	}
 	matched, _, ok := matchVideoPricingTier(tiers, generationRequestMeta{Duration: 6, Resolution: "720p"})
 	if !ok || matched.Credits != 20 {
-		t.Fatalf("specific tier=%+v ok=%v, want 20 credits", matched, ok)
+		t.Fatalf("resolution tier=%+v ok=%v, want 2 points per second", matched, ok)
 	}
-	matched, _, ok = matchVideoPricingTier(tiers, generationRequestMeta{Duration: 6, Resolution: "1080p"})
-	if !ok || matched.Credits != 8 {
-		t.Fatalf("fallback tier=%+v ok=%v, want 8 credits", matched, ok)
+	if _, _, ok = matchVideoPricingTier(tiers, generationRequestMeta{Duration: 6, Resolution: "480p"}); ok {
+		t.Fatal("unconfigured resolution should use the rule default rate")
 	}
 }

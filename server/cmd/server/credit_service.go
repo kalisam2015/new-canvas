@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +11,24 @@ import (
 
 var errInsufficientCredit = errors.New("insufficient credit")
 var errInvalidCreditChange = errors.New("invalid credit change")
+
+const creditScale int64 = 10
+
+func parseCredit(value float64) (int64, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1_000_000_000 {
+		return 0, false
+	}
+	scaled := value * float64(creditScale)
+	rounded := math.Round(scaled)
+	if math.Abs(scaled-rounded) > 0.000001 {
+		return 0, false
+	}
+	return int64(rounded), true
+}
+
+func displayCredit(value int64) float64 {
+	return float64(value) / float64(creditScale)
+}
 
 const (
 	creditLedgerRecharge          = "recharge"
@@ -74,6 +93,25 @@ func applyCreditChange(ctx context.Context, tx pgx.Tx, change creditChange) (int
 		return balance, err
 	}
 	return next, nil
+}
+
+func adjustGenerationReservation(ctx context.Context, tx pgx.Tx, orderID, userID string, extra int64) (int64, error) {
+	if extra == 0 {
+		return 0, errInvalidCreditChange
+	}
+	change := creditChange{
+		UserID:      userID,
+		Amount:      -extra,
+		ReferenceID: orderID,
+		SourceType:  "generation_order",
+		Remark:      "生成任务按实际用量结算",
+	}
+	if extra > 0 {
+		change.Type = creditLedgerGenerationReserve
+	} else {
+		change.Type = creditLedgerGenerationRefund
+	}
+	return applyCreditChange(ctx, tx, change)
 }
 
 func validCreditLedgerType(value string) bool {

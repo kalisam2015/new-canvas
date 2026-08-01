@@ -72,7 +72,7 @@ func (a *app) listAdminCreditLedger(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "\u8bfb\u53d6\u989d\u5ea6\u660e\u7ec6\u5931\u8d25")
 			return
 		}
-		items = append(items, gin.H{"id": id, "amount": amount, "balanceAfter": balanceAfter, "type": kind, "remark": remark, "createdAt": createdAt, "referenceId": referenceID, "sourceType": sourceType, "auditLogId": auditLogID, "userId": userID, "username": username, "displayName": displayName, "capability": orderCapability, "model": model, "orderStatus": generationStatus, "operatorId": operatorID, "operatorUsername": operatorUsername, "operatorDisplayName": operatorDisplayName, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "pricingRuleDeleted": pricingRuleDeleted})
+		items = append(items, gin.H{"id": id, "amount": displayCredit(amount), "balanceAfter": displayCredit(balanceAfter), "type": kind, "remark": remark, "createdAt": createdAt, "referenceId": referenceID, "sourceType": sourceType, "auditLogId": auditLogID, "userId": userID, "username": username, "displayName": displayName, "capability": orderCapability, "model": model, "orderStatus": generationStatus, "operatorId": operatorID, "operatorUsername": operatorUsername, "operatorDisplayName": operatorDisplayName, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "pricingRuleDeleted": pricingRuleDeleted})
 	}
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "\u8bfb\u53d6\u989d\u5ea6\u660e\u7ec6\u5931\u8d25")
