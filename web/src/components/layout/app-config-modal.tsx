@@ -5,10 +5,12 @@ import { useEffect, useRef, useState } from "react";
 import { ModelPicker } from "@/components/model-picker";
 import { ConfigPromptSources } from "@/components/layout/config-prompt-sources";
 import { exportAppConfig, importAppConfig } from "@/services/config-file";
+import { saveUserPreferences } from "@/services/api/preferences";
 import { syncAppDataToWebdav, type AppSyncDomainKey, type AppSyncProgressEvent } from "@/services/app-sync";
 import { testWebdavConnection, WEBDAV_MANIFEST_FILE_NAME } from "@/services/webdav-sync";
 import { audioFormatOptions, audioVoiceOptions, normalizeAudioSpeedValue } from "@/lib/audio-generation";
 import { useConfigStore, type ConfigTabKey, type ModelCapability } from "@/stores/use-config-store";
+import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
 
 type ModelGroup = {
     capability: ModelCapability;
@@ -65,14 +67,23 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "preferenc
     const shouldPromptContinue = useConfigStore((state) => state.shouldPromptContinue);
     const setConfigDialogOpen = useConfigStore((state) => state.setConfigDialogOpen);
     const clearPromptContinue = useConfigStore((state) => state.clearPromptContinue);
+    const sourceVisibility = usePromptSourceStore((state) => state.sourceVisibility);
+    const schedule = usePromptSourceStore((state) => state.schedule);
     const webdavReady = Boolean(webdav.url.trim());
     useEffect(() => setActiveTab(initialTab), [initialTab]);
 
-    const finishConfig = () => {
-        setConfigDialogOpen(false);
-        if (!shouldPromptContinue) return;
-        message.info("偏好已保存，请重新发起刚才的请求");
-        clearPromptContinue();
+    const finishConfig = async () => {
+        try {
+            await saveUserPreferences({ config, webdav, promptSources: { sourceVisibility, schedule } });
+            message.success("偏好已保存");
+            setConfigDialogOpen(false);
+            if (shouldPromptContinue) {
+                message.info("偏好已保存，请重新发起刚才的请求");
+                clearPromptContinue();
+            }
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "偏好保存失败");
+        }
     };
 
     const testWebdav = async () => {
@@ -256,7 +267,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "preferenc
             />
             {showDoneButton ? (
                 <div className="mt-4 flex justify-end">
-                    <Button type="primary" onClick={finishConfig}>
+                    <Button type="primary" onClick={() => void finishConfig()}>
                         完成
                     </Button>
                 </div>

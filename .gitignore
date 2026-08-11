@@ -6,6 +6,9 @@ node_modules/
 data/
 *.log
 *.tsbuildinfo
+server/*.exe
+server/new-canvas-server
+server/start-with-reqable-proxy.ps1
 .DS_Store
 .idea
 web/dist

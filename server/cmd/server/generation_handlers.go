@@ -84,6 +84,10 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		return
 	}
 	var orderID string
+	internalDetailTextStep := false
+	internalDetailImageStep := false
+	finalDetailImageStep := strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Image-Feature-Final")), "true")
+	featureOrderID := strings.TrimSpace(c.GetHeader("X-Image-Feature-Order-ID"))
 	trackedOrderID := strings.TrimSpace(c.GetHeader("X-Generation-Order-ID"))
 	var channels []platformChannel
 	if c.Request.Method != http.MethodPost {
@@ -103,32 +107,46 @@ func (a *app) proxyGeneration(c *gin.Context) {
 			return
 		}
 	}
-	if c.Request.Method == http.MethodPost {
-		idempotencyKey := strings.TrimSpace(c.GetHeader("X-Idempotency-Key"))
-		if idempotencyKey == "" || len(idempotencyKey) > 128 {
-			failCode(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "请求缺少有效的幂等标识")
+	if c.Request.Method == http.MethodPost && featureOrderID != "" {
+		if !a.activeImageFeatureOrder(c, found.ID, featureOrderID, capability) {
+			failCode(c, http.StatusForbidden, "FEATURE_ORDER_UNAVAILABLE", "生图功能订单不可用")
 			return
 		}
-		orderID, err = a.reserveGeneration(c, found, capability, channels[0], idempotencyKey, meta)
-		if err != nil {
-			return
+		if capability == "text" || capability == "image" {
+			var featureCode string
+			if a.db.QueryRow(c, "SELECT feature_code FROM generation_orders WHERE id=$1 AND user_id=$2", featureOrderID, found.ID).Scan(&featureCode) == nil && featureCode == "image.detail" {
+				internalDetailTextStep = capability == "text"
+				internalDetailImageStep = capability == "image"
+			}
 		}
-		if !a.markGenerationProcessing(c, orderID) {
-			a.refundGeneration(c, orderID, "generation order start failed")
-			fail(c, http.StatusInternalServerError, "生成订单开始失败")
-			return
+		if !internalDetailTextStep && (capability == "video" || capability == "text" || capability == "audio" || capability == "video-analysis") {
+			orderID = featureOrderID
 		}
+	}
+	if c.Request.Method == http.MethodPost && featureOrderID == "" {
+		failCode(c, http.StatusForbidden, "FEATURE_ORDER_REQUIRED", "该功能尚未配置功能价格或未创建功能订单")
+		return
 	}
 	var response *http.Response
 	var usedChannel platformChannel
+	routingOrderID := orderID
+	if internalDetailTextStep {
+		routingOrderID = featureOrderID
+	}
 	for index, channel := range channels {
+		if index == 0 && featureOrderID != "" && capability == "image" && c.Request.Method == http.MethodPost {
+			if !a.submitImageFeatureRequest(c, featureOrderID, model, channel.ID) {
+				fail(c, http.StatusConflict, "功能订单无法提交")
+				return
+			}
+		}
 		response, err = forwardGenerationRequest(c, channel, path, body)
 		if err != nil {
-			if index+1 < len(channels) && retryableChannelError(err) && a.moveGenerationOrderChannel(c, orderID, channels[index+1]) {
+			if index+1 < len(channels) && retryableChannelError(err) && a.moveGenerationOrderChannel(c, routingOrderID, channels[index+1]) {
 				continue
 			}
-			if orderID != "" {
-				a.refundGeneration(c, orderID, "上游请求失败")
+			if routingOrderID != "" {
+				a.refundGeneration(c, routingOrderID, "上游请求失败")
 			}
 			fail(c, http.StatusBadGateway, "上游请求失败")
 			return
@@ -139,25 +157,92 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		}
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 		response.Body.Close()
-		if index+1 < len(channels) && retryableChannelStatus(response.StatusCode) && a.moveGenerationOrderChannel(c, orderID, channels[index+1]) {
+		if index+1 < len(channels) && retryableChannelStatus(response.StatusCode) && a.moveGenerationOrderChannel(c, routingOrderID, channels[index+1]) {
 			continue
 		}
 		if orderID != "" {
 			a.refundGeneration(c, orderID, string(message))
+		} else if featureOrderID != "" && capability != "image" {
+			a.refundGeneration(c, featureOrderID, string(message))
+		} else if featureOrderID != "" {
+			if response.StatusCode >= http.StatusInternalServerError {
+				// The image request was already submitted. A 5xx response can still mean the
+				// provider accepted and billed it, so retain the order for reconciliation.
+				a.markImageFeatureOrderUncertain(c, featureOrderID, "上游返回服务异常，生成结果待确认")
+				fail(c, http.StatusBadGateway, "上游已受理请求但结果未回传，费用待确认")
+				return
+			}
+			if !internalDetailImageStep {
+				_ = a.recordImageFeatureImageResult(c, featureOrderID, false)
+			}
+			if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+				detail := "生图渠道已配置，但上游拒绝了当前模型请求；请检查该渠道 API Key、套餐余额和模型权限"
+				if upstreamDetail := generationResponseError(message); upstreamDetail != "" && upstreamDetail != "上游返回错误" {
+					detail += "。上游说明：" + upstreamDetail
+				}
+				failCode(c, response.StatusCode, "UPSTREAM_IMAGE_AUTHORIZATION", detail)
+				return
+			}
 		}
 		c.Data(response.StatusCode, response.Header.Get("Content-Type"), message)
 		return
 	}
 	if response == nil {
-		if orderID != "" {
-			a.refundGeneration(c, orderID, "没有可用的上游渠道")
+		if routingOrderID != "" {
+			a.refundGeneration(c, routingOrderID, "没有可用的上游渠道")
 		}
 		fail(c, http.StatusBadGateway, "没有可用的上游渠道")
 		return
 	}
+	if featureOrderID != "" {
+		a.recordImageFeatureExecution(c, featureOrderID, capability, model, usedChannel.ID)
+	}
 	defer response.Body.Close()
-	if orderID != "" {
-		c.Header("X-Generation-Order-ID", orderID)
+	if featureOrderID != "" && capability == "image" && c.Request.Method == http.MethodPost {
+		payload, readErr := io.ReadAll(io.LimitReader(response.Body, 52<<20))
+		if readErr != nil {
+			// The upstream accepted the request; the result is unknown, so retain the submitted order.
+			fail(c, http.StatusBadGateway, "上游图片响应读取失败，订单将继续等待上游结果")
+			return
+		}
+		if upstreamError := generationResponseError(payload); upstreamError != "" {
+			if !internalDetailImageStep {
+				_ = a.recordImageFeatureImageResult(c, featureOrderID, false)
+			}
+			fail(c, http.StatusBadGateway, upstreamError)
+			return
+		}
+		actualCount := generationResponseImageCount(payload)
+		if actualCount == 0 {
+			if !internalDetailImageStep {
+				_ = a.recordImageFeatureImageResult(c, featureOrderID, false)
+			}
+			fail(c, http.StatusBadGateway, "上游未返回图片结果")
+			return
+		}
+		if actualCount > int(meta.Count) {
+			actualCount = int(meta.Count)
+		}
+		if !internalDetailImageStep || finalDetailImageStep {
+			if err := a.recordImageFeatureImageResult(context.WithoutCancel(c), featureOrderID, actualCount > 0); err != nil {
+				fail(c, http.StatusInternalServerError, "功能订单结算失败")
+				return
+			}
+		}
+		if contentType := response.Header.Get("Content-Type"); contentType != "" {
+			c.Header("Content-Type", contentType)
+		}
+		c.Data(response.StatusCode, response.Header.Get("Content-Type"), payload)
+		return
+	}
+	if orderID != "" || internalDetailTextStep {
+		billingOrderID := orderID
+		if internalDetailTextStep {
+			billingOrderID = featureOrderID
+		}
+		if orderID != "" {
+			c.Header("X-Generation-Order-ID", orderID)
+		}
 		if capability == "video" && strings.HasPrefix(path, "/videos") && c.Request.Method == http.MethodPost {
 			payload, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
 			if readErr != nil {
@@ -225,22 +310,22 @@ func (a *app) proxyGeneration(c *gin.Context) {
 		if c.Request.Method == http.MethodPost {
 			payload, readErr := io.ReadAll(io.LimitReader(response.Body, 52<<20))
 			if readErr != nil {
-				a.refundGeneration(c, orderID, "上游响应读取失败")
+				a.refundGeneration(c, billingOrderID, "上游响应读取失败")
 				fail(c, http.StatusBadGateway, "上游响应读取失败，额度已退还")
 				return
 			}
 			contentType := response.Header.Get("Content-Type")
 			if upstreamError := generationResponseBusinessError(payload, contentType); upstreamError != "" {
-				a.refundGeneration(c, orderID, upstreamError)
+				a.refundGeneration(c, billingOrderID, upstreamError)
 				fail(c, http.StatusBadGateway, upstreamError+"，额度已退还")
 				return
 			}
 			if !generationResponseHasResult(capability, payload, contentType) {
-				a.refundGeneration(c, orderID, "上游未返回有效生成结果")
+				a.refundGeneration(c, billingOrderID, "上游未返回有效生成结果")
 				fail(c, http.StatusBadGateway, "上游未返回有效生成结果，额度已退还")
 				return
 			}
-			if !a.completeGeneration(c, orderID, usedChannel.ID) {
+			if !internalDetailTextStep && !a.completeGeneration(c, orderID, usedChannel.ID) {
 				a.refundGeneration(c, orderID, "生成订单完成失败")
 				fail(c, http.StatusConflict, "生成订单完成失败，额度已退还")
 				return
@@ -254,7 +339,9 @@ func (a *app) proxyGeneration(c *gin.Context) {
 	}
 	if trackedOrderID != "" {
 		if c.Request.Method == http.MethodDelete {
-			a.refundGeneration(c, trackedOrderID, "用户取消生成")
+			// A cancellation request being accepted does not prove the upstream task was
+			// stopped before billing. Keep the submitted order and let status reconciliation
+			// refund only after the upstream confirms cancellation.
 			c.Status(response.StatusCode)
 			return
 		}
@@ -419,7 +506,9 @@ func forwardGenerationRequest(c *gin.Context, channel platformChannel, path stri
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(c, c.Request.Method, upstream.String(), bytes.NewReader(body))
+	// Once this proxy has accepted a generation request, a browser disconnect must not
+	// cancel the upstream call and turn a possibly billable request into a refund.
+	req, err := http.NewRequestWithContext(context.WithoutCancel(c), c.Request.Method, upstream.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -1148,7 +1237,9 @@ func (a *app) refundGeneration(ctx context.Context, orderID, reason string) {
 
 func (a *app) recoverExpiredGenerations(ctx context.Context) {
 	for {
-		rows, err := a.db.Query(ctx, "SELECT id::text FROM generation_orders WHERE (status IN ('reserved', 'processing') AND updated_at < NOW() - INTERVAL '10 minutes') OR (status = 'submitted' AND updated_at < NOW() - INTERVAL '2 hours')")
+		// Only requests which never reached an upstream submission are safe to refund
+		// by timeout. Submitted work is reconciled below, even after a browser closes.
+		rows, err := a.db.Query(ctx, "SELECT id::text FROM generation_orders WHERE status IN ('reserved', 'processing') AND updated_at < NOW() - INTERVAL '10 minutes'")
 		if err == nil {
 			orderIDs := make([]string, 0)
 			for rows.Next() {
@@ -1162,10 +1253,70 @@ func (a *app) recoverExpiredGenerations(ctx context.Context) {
 				a.refundGeneration(ctx, orderID, "生成订单超时，额度已退还")
 			}
 		}
+		a.reconcileSubmittedFeatureVideos(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Minute):
+		}
+	}
+}
+
+// Reconcile async feature-video orders independently from the browser. The order
+// already stores its immutable upstream task and routed channel, so restart, refresh
+// and disconnect cannot lose the final billing decision.
+func (a *app) reconcileSubmittedFeatureVideos(ctx context.Context) {
+	rows, err := a.db.Query(ctx, "SELECT id::text, channel_id, upstream_task_id FROM generation_orders WHERE feature_code='video.generate' AND status='submitted' AND upstream_task_id<>'' LIMIT 100")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	type pending struct{ id, channelID, taskID string }
+	items := []pending{}
+	for rows.Next() {
+		var item pending
+		if rows.Scan(&item.id, &item.channelID, &item.taskID) == nil {
+			items = append(items, item)
+		}
+	}
+	for _, item := range items {
+		channel, ok := a.findPlatformChannelByID(ctx, item.channelID)
+		if !ok {
+			continue
+		}
+		upstream, err := url.Parse(strings.TrimRight(channel.BaseURL, "/") + seedanceGenerationPath("/videos/"+url.PathEscape(item.taskID)))
+		if err != nil {
+			continue
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, upstream.String(), nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		if channel.Protocol == "gemini" {
+			req.Header.Set("x-goog-api-key", channel.APIKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+channel.APIKey)
+		}
+		response, err := generationHTTPClient.Do(req)
+		cancel()
+		if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+			if response != nil {
+				response.Body.Close()
+			}
+			continue // unavailable or ambiguous: retain the charge and retry later
+		}
+		payload, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+		response.Body.Close()
+		if readErr != nil {
+			continue
+		}
+		switch generationResponseStatus(payload) {
+		case "completed", "succeeded":
+			a.completeSubmittedGeneration(ctx, item.id)
+		case "failed", "cancelled", "expired":
+			a.refundGeneration(ctx, item.id, "上游任务已确认"+generationResponseStatus(payload))
 		}
 	}
 }

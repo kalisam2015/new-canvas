@@ -17,6 +17,7 @@ services:
       dockerfile: Dockerfile
     environment:
       DATABASE_URL: postgres://new_canvas:local-dev-password@postgres:5432/new_canvas?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-}
       SESSION_COOKIE_SECURE: "false"
     depends_on:
       postgres:

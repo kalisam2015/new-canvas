@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, App, Button, Drawer, Form, Input, InputNumber, Select, Space, Switch, Table, Tag } from "antd";
 import { BadgeDollarSign, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { createPricingRule, deletePricingRule, getPlatformModelOptions, getPlatformServiceOptions, getPricingRules, updatePricingRule, type PlatformModelOption, type PlatformServiceOption, type PricingRule, type VideoPricingTier } from "@/services/api/billing";
+import { createImageFeaturePrice, createPricingRule, deletePricingRule, getImageFeaturePrices, getPlatformModelOptions, getPlatformServiceOptions, updateImageFeaturePrice, updatePricingRule, type ImageFeaturePrice, type PlatformModelOption, type PlatformServiceOption, type PricingRule, type VideoPricingTier } from "@/services/api/billing";
 import { getAdminChannels, type PlatformChannel } from "@/services/api/channels";
 
 const names = { text: "文本", "video-analysis": "视频理解", image: "图片", audio: "音频", transcription: "语音转写", video: "视频" };
@@ -25,6 +25,7 @@ const billingModes = [
     { value: "per_1k_tokens", label: "每千输入 Token（估算）" },
 ];
 const capabilityBillingModes = { image: ["per_item"], video: ["per_second"], "video-analysis": ["fixed"], audio: ["fixed", "per_second", "per_1k_chars"], transcription: ["per_second"], text: ["fixed", "per_1k_chars", "per_1k_tokens"] };
+const modelBillingCapabilities = Object.entries(names).filter(([value]) => value === "video");
 type Values = {
     capability: keyof typeof names;
     model: string;
@@ -51,6 +52,9 @@ type Values = {
 export default function AdminBillingPage() {
     const { message, modal } = App.useApp();
     const [items, setItems] = useState<PricingRule[]>([]);
+    const [imageFeaturePrices, setImageFeaturePrices] = useState<ImageFeaturePrice[]>([]);
+    const [editingImageFeature, setEditingImageFeature] = useState<ImageFeaturePrice | null>(null);
+    const [addingImageFeature, setAddingImageFeature] = useState(false);
     const [models, setModels] = useState<PlatformModelOption[]>([]);
     const [services, setServices] = useState<PlatformServiceOption[]>([]);
     const [channels, setChannels] = useState<PlatformChannel[]>([]);
@@ -59,8 +63,9 @@ export default function AdminBillingPage() {
     const load = async () => {
         setLoading(true);
         try {
-            const [rules, modelItems, serviceItems, channelItems] = await Promise.all([getPricingRules(), getPlatformModelOptions(), getPlatformServiceOptions(), getAdminChannels()]);
-            setItems(rules);
+            const [imagePrices, modelItems, serviceItems, channelItems] = await Promise.all([getImageFeaturePrices(), getPlatformModelOptions(), getPlatformServiceOptions(), getAdminChannels()]);
+            setItems([]);
+            setImageFeaturePrices(imagePrices);
             setModels(modelItems);
             setServices(serviceItems);
             setChannels(channelItems);
@@ -119,15 +124,100 @@ export default function AdminBillingPage() {
                         <Button icon={<RefreshCw className="size-4" />} onClick={() => void load()}>
                             刷新
                         </Button>
-                        <Button type="primary" icon={<Plus className="size-4" />} onClick={() => setEditing("new")}>
+                        <Button type="primary" icon={<Plus className="size-4" />} onClick={() => setAddingImageFeature(true)}>
                             新增规则
                         </Button>
                     </Space>
                 </div>
+                <section className="mb-8">
+                    <div className="mb-3 flex items-end justify-between gap-4">
+                        <div>
+                            <h2 className="text-base font-semibold">生图功能价格</h2>
+                            <p className="mt-1 text-sm text-stone-500">用户按最终成功结果计费；功能内部的模型调用与渠道路由不在这里配置。</p>
+                        </div>
+                    </div>
+                    <Table<ImageFeaturePrice>
+                        rowKey="featureCode"
+                        size="small"
+                        pagination={false}
+                        dataSource={imageFeaturePrices.filter((item) => item.featureCode.startsWith("image."))}
+                        columns={[
+                            { title: "功能", dataIndex: "name" },
+                            { title: "单价", render: (_, item) => `${item.unitCredits} 点 / 成功${item.featureCode === "image.detail" ? "套" : "张"}` },
+                            { title: "状态", dataIndex: "enabled", render: (enabled) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
+                            { title: "备注", dataIndex: "remark", ellipsis: true },
+                            { title: "操作", width: 72, render: (_, item) => <Button type="text" icon={<Pencil className="size-4" />} title="编辑功能价格" onClick={() => setEditingImageFeature(item)} /> },
+                        ]}
+                    />
+                </section>
+                <section>
+                    <div className="hidden">
+                        <h2 className="text-base font-semibold">其他模型计费规则</h2>
+                        <p className="mt-1 text-sm text-stone-500">用于文本、视频、音频、转写和视频理解；图片能力已统一改为按生图功能计费。</p>
+                    </div>
+                <div className="mb-3">
+                    <h2 className="text-base font-semibold">生视频价格</h2>
+                    <p className="mt-1 text-sm text-stone-500">按视频功能的实际用量计费，内部模型与渠道不影响用户价格。</p>
+                </div>
+                <Table<ImageFeaturePrice>
+                    rowKey="featureCode"
+                    size="small"
+                    loading={loading}
+                    pagination={false}
+                    dataSource={imageFeaturePrices.filter((item) => item.featureCode.startsWith("video."))}
+                    columns={[
+                        { title: "功能", dataIndex: "name" },
+                        { title: "口播校准", render: (_, item) => item.name === "反推视频分镜" ? (item.deepgramEnabled ? "启用口播校准" : "不启用") : "—" },
+                        { title: "计费方式", render: (_, item) => item.billingMode === "per_second" ? "按视频时长" : "按次" },
+                        { title: "单价", render: (_, item) => `${item.unitCredits} 点 / ${item.billingMode === "per_second" ? "秒" : "次"}` },
+                        { title: "状态", dataIndex: "enabled", render: (enabled) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
+                        { title: "备注", dataIndex: "remark", ellipsis: true },
+                        { title: "操作", width: 72, render: (_, item) => <Button type="text" icon={<Pencil className="size-4" />} title="编辑视频价格" onClick={() => setEditingImageFeature(item)} /> },
+                    ]}
+                />
+                <section className="mt-8">
+                    <div className="mb-3">
+                        <h2 className="text-base font-semibold">文本功能价格</h2>
+                        <p className="mt-1 text-sm text-stone-500">仅对用户可直接使用的文本功能收费；详情图等功能内部的文本步骤不单独收费。</p>
+                    </div>
+                    <Table<ImageFeaturePrice>
+                        rowKey="featureCode"
+                        size="small"
+                        pagination={false}
+                        dataSource={imageFeaturePrices.filter((item) => item.featureCode.startsWith("text."))}
+                        columns={[
+                            { title: "功能", dataIndex: "name" },
+                            { title: "单价", render: (_, item) => `${item.unitCredits} 点 / 次` },
+                            { title: "状态", dataIndex: "enabled", render: (enabled) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
+                            { title: "备注", dataIndex: "remark", ellipsis: true },
+                            { title: "操作", width: 72, render: (_, item) => <Button type="text" icon={<Pencil className="size-4" />} title="编辑文本功能价格" onClick={() => setEditingImageFeature(item)} /> },
+                        ]}
+                    />
+                </section>
+                <section className="mt-8">
+                    <div className="mb-3">
+                        <h2 className="text-base font-semibold">音频功能价格</h2>
+                        <p className="mt-1 text-sm text-stone-500">仅对用户直接发起的音频生成收费；详情图、视频等功能内的辅助步骤不重复收费。</p>
+                    </div>
+                    <Table<ImageFeaturePrice>
+                        rowKey="featureCode"
+                        size="small"
+                        pagination={false}
+                        dataSource={imageFeaturePrices.filter((item) => item.featureCode.startsWith("audio."))}
+                        columns={[
+                            { title: "功能", dataIndex: "name" },
+                            { title: "单价", render: (_, item) => `${item.unitCredits} 点 / 次` },
+                            { title: "状态", dataIndex: "enabled", render: (enabled) => <Tag color={enabled ? "success" : "default"}>{enabled ? "启用" : "停用"}</Tag> },
+                            { title: "备注", dataIndex: "remark", ellipsis: true },
+                            { title: "操作", width: 72, render: (_, item) => <Button type="text" icon={<Pencil className="size-4" />} title="编辑音频功能价格" onClick={() => setEditingImageFeature(item)} /> },
+                        ]}
+                    />
+                </section>
                 <Table<PricingRule>
+                    className="hidden"
                     rowKey="id"
                     loading={loading}
-                    dataSource={items}
+                    dataSource={items.filter((item) => item.capability === "video")}
                     scroll={{ x: 1000 }}
                     columns={[
                         { title: "编号", dataIndex: "ruleNumber", width: 80, render: (value) => `#${value}` },
@@ -163,6 +253,7 @@ export default function AdminBillingPage() {
                         },
                     ]}
                 />
+                </section>
             </div>
             <RuleDrawer
                 key={editing === "new" ? "new" : editing?.id || "closed"}
@@ -176,7 +267,115 @@ export default function AdminBillingPage() {
                     await load();
                 }}
             />
+            <ImageFeaturePriceDrawer
+                key={editingImageFeature?.featureCode || "closed"}
+                item={editingImageFeature}
+                onClose={() => setEditingImageFeature(null)}
+                onSaved={async () => {
+                    setEditingImageFeature(null);
+                    await load();
+                }}
+            />
+            <FeaturePriceCreateDrawer open={addingImageFeature} onClose={() => setAddingImageFeature(false)} onSaved={async () => { setAddingImageFeature(false); await load(); }} />
         </main>
+    );
+}
+
+function ImageFeaturePriceDrawer({ item, onClose, onSaved }: { item: ImageFeaturePrice | null; onClose: () => void; onSaved: () => Promise<void> }) {
+    const { message } = App.useApp();
+    const [form] = Form.useForm<Pick<ImageFeaturePrice, "unitCredits" | "enabled" | "remark" | "billingMode" | "deepgramEnabled">>();
+    const isVideo = item?.featureCode.startsWith("video.");
+    const isAudio = item?.featureCode.startsWith("audio.");
+    const isStoryboard = item?.featureCode.startsWith("video.storyboard.");
+    const billingMode = Form.useWatch("billingMode", form) || item?.billingMode || "fixed";
+    const unitName = item?.featureCode === "image.detail" ? "套" : isVideo && billingMode === "per_second" ? "秒" : isVideo || isAudio || item?.featureCode.startsWith("text.") ? "次" : "张";
+    const pricingSummary = isVideo ? `${billingMode === "per_second" ? "按视频时长" : "按次"}计费` : `成功${unitName}才计费`;
+    return (
+        <Drawer
+            open={Boolean(item)}
+            title={item ? <div><div className="text-base font-semibold">{item.name}</div><div className="mt-1 text-xs font-normal text-stone-500">{pricingSummary}</div></div> : ""}
+            onClose={onClose}
+            destroyOnClose
+            width={400}
+            styles={{ header: { padding: "20px 24px 16px" }, body: { padding: "8px 24px 24px" } }}
+        >
+            {item ? (
+                <Form
+                    form={form}
+                    layout="vertical"
+                    initialValues={{ unitCredits: item.unitCredits, enabled: item.enabled, remark: item.remark, ...(isVideo ? { billingMode: item.billingMode || "fixed" } : {}), ...(isStoryboard ? { deepgramEnabled: item.deepgramEnabled ?? item.featureCode.endsWith("deepgram_on") } : {}) }}
+                    onFinish={async (value) => {
+                        try {
+                            await updateImageFeaturePrice(item.featureCode, value);
+                            message.success("功能价格已保存");
+                            await onSaved();
+                        } catch (error) {
+                            message.error(error instanceof Error ? error.message : "保存功能价格失败");
+                        }
+                    }}
+                >
+                    <div className="mb-6 grid grid-cols-2 gap-3 rounded-xl border border-stone-200/80 bg-stone-50/80 p-3 text-sm dark:border-stone-800 dark:bg-stone-900/50">
+                        <div><div className="text-xs text-stone-500">计费依据</div><div className="mt-1 font-medium">{pricingSummary}</div></div>
+                        <div><div className="text-xs text-stone-500">当前价格</div><div className="mt-1 font-medium">{item.unitCredits} 点 / {unitName}</div></div>
+                    </div>
+                    {isVideo ? <Form.Item name="billingMode" label="计费方式" rules={[{ required: true }]}><Select options={[{ value: "fixed", label: "按次" }, { value: "per_second", label: isStoryboard ? "按原视频时长" : "按生成视频时长" }]} /></Form.Item> : null}
+                    {isStoryboard ? <Form.Item label="口播校准"><div className="rounded-lg border border-stone-200 px-3 py-2 text-sm dark:border-stone-800">{item.deepgramEnabled || item.featureCode.endsWith("deepgram_on") ? "启用口播校准" : "不启用口播校准"}</div></Form.Item> : null}
+                    <Form.Item name="unitCredits" label="价格" extra={`每${unitName} ${isVideo ? "使用" : "成功"}一次所需点数`} rules={[{ required: true, type: "number", min: 0.1, message: "请输入大于 0 的价格" }]}>
+                        <InputNumber min={0.1} precision={1} step={0.1} className="w-full" addonAfter="点" />
+                    </Form.Item>
+                    <Form.Item name="enabled" label="状态" valuePropName="checked"><Switch checkedChildren="启用" unCheckedChildren="停用" /></Form.Item>
+                    <Form.Item name="remark" label="备注（可选）"><Input.TextArea rows={2} maxLength={500} placeholder="仅供管理员识别" /></Form.Item>
+                    <Button type="primary" htmlType="submit" block size="large">保存价格</Button>
+                </Form>
+            ) : null}
+        </Drawer>
+    );
+}
+
+function FeaturePriceCreateDrawer({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved: () => Promise<void> }) {
+    const { message } = App.useApp();
+    const [form] = Form.useForm<{ type: "image" | "video" | "text" | "audio"; feature: "image.normal" | "image.competitor" | "image.detail" | "text.generate" | "text.reverse_prompt" | "audio.generate" | "video.generate" | "video.storyboard"; deepgramMode?: "off" | "on"; billingMode?: "fixed" | "per_second"; unitCredits: number; enabled: boolean; remark: string }>();
+    const featureOptions = [
+        { value: "image.normal" as const, label: "普通生图", type: "image" as const },
+        { value: "image.competitor" as const, label: "竞品复刻", type: "image" as const },
+        { value: "image.detail" as const, label: "详情图生成", type: "image" as const },
+        { value: "text.generate" as const, label: "文本生成", type: "text" as const },
+        { value: "text.reverse_prompt" as const, label: "反推提示词", type: "text" as const },
+        { value: "audio.generate" as const, label: "音频生成", type: "audio" as const },
+        { value: "video.generate" as const, label: "视频生成", type: "video" as const },
+        { value: "video.storyboard" as const, label: "反推视频分镜", type: "video" as const },
+    ];
+    const type = Form.useWatch("type", form) || "image";
+    const feature = Form.useWatch("feature", form) || "image.normal";
+    const isStoryboard = feature === "video.storyboard";
+    const billingMode = Form.useWatch("billingMode", form) || "fixed";
+    const unitName = feature === "image.detail" ? "套" : type === "video" && billingMode === "per_second" ? "秒" : type === "video" ? "条" : type === "text" || type === "audio" ? "次" : "张";
+    const priceLabel = type === "video" ? `每${billingMode === "per_second" ? "秒" : "次"}单价（点）` : `每${unitName}成功结果单价（点）`;
+    return (
+        <Drawer open={open} title="新增功能价格规则" onClose={onClose} destroyOnClose width={420}>
+            <Form form={form} layout="vertical" initialValues={{ type: "image", feature: "image.normal", billingMode: "fixed", deepgramMode: "off", unitCredits: 1, enabled: true }} onFinish={async (value) => {
+                try {
+                    const feature = featureOptions.find((item) => item.value === value.feature);
+                    if (!feature) throw new Error("请选择对应功能");
+                    const deepgramEnabled = value.deepgramMode === "on";
+                    const featureCode = isStoryboard ? (deepgramEnabled ? "video.storyboard.deepgram_on" : "video.storyboard.deepgram_off") : feature.value;
+                    await createImageFeaturePrice({ featureCode, type: feature.type, name: feature.label, unitCredits: value.unitCredits, enabled: value.enabled, remark: value.remark || "", billingMode: value.billingMode, ...(isStoryboard ? { deepgramEnabled } : {}) });
+                    message.success("功能价格规则已新增");
+                    await onSaved();
+                } catch (error) {
+                    message.error(error instanceof Error ? error.message : "新增功能价格失败");
+                }
+            }}>
+                <Form.Item name="type" label="计费类别" rules={[{ required: true }]}><Select options={[{ value: "image", label: "生图" }, { value: "video", label: "生视频" }, { value: "text", label: "文本" }, { value: "audio", label: "音频" }]} onChange={(value) => form.setFieldsValue({ feature: value === "image" ? "image.normal" : value === "video" ? "video.generate" : value === "audio" ? "audio.generate" : "text.generate", deepgramMode: "off", billingMode: "fixed" })} /></Form.Item>
+                <Form.Item name="feature" label="对应功能" rules={[{ required: true, message: "请选择对应功能" }]}><Select options={featureOptions.filter((item) => item.type === type).map(({ value, label }) => ({ value, label }))} /></Form.Item>
+                {type === "video" ? <Form.Item name="billingMode" label="计费方式" rules={[{ required: true }]}><Select options={[{ value: "fixed", label: "按次" }, { value: "per_second", label: isStoryboard ? "按原视频总时长" : "按生成视频时长" }]} /></Form.Item> : null}
+                {isStoryboard ? <Form.Item name="deepgramMode" label="口播校准价格条件" rules={[{ required: true }]}><Select options={[{ value: "off", label: "不启用口播校准" }, { value: "on", label: "启用口播校准" }]} /></Form.Item> : null}
+                <Form.Item name="unitCredits" label={priceLabel} extra={type === "video" ? undefined : `总价 = 每${unitName}单价 × 最终成功${unitName}数`} rules={[{ required: true, type: "number", min: 0.1, message: "请输入大于 0 的单价" }]}><InputNumber className="w-full" min={0.1} precision={1} step={0.1} /></Form.Item>
+                <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+                <Form.Item name="remark" label="备注"><Input.TextArea rows={3} maxLength={500} /></Form.Item>
+                <Button type="primary" htmlType="submit" block>新增规则</Button>
+            </Form>
+        </Drawer>
     );
 }
 
@@ -220,7 +419,7 @@ function conditionLabel(key: string) {
 function RuleDrawer({ editing, models, services, channels, onClose, onSaved }: { editing: PricingRule | "new" | null; models: PlatformModelOption[]; services: PlatformServiceOption[]; channels: PlatformChannel[]; onClose: () => void; onSaved: () => Promise<void> }) {
     const { message } = App.useApp();
     const [form] = Form.useForm<Values>();
-    const capability = Form.useWatch("capability", form) || "image";
+    const capability = Form.useWatch("capability", form) || "video";
     const operation = Form.useWatch("operation", form) || "generate";
     const billingMode = Form.useWatch("billingMode", form) || "per_item";
     const useImageConditions = Form.useWatch("useImageConditions", form) || false;
@@ -230,9 +429,10 @@ function RuleDrawer({ editing, models, services, channels, onClose, onSaved }: {
     const isTranscription = capability === "transcription" && operation === "transcription";
     const isAudioPerSecond = capability === "audio" && operation === "generate" && billingMode === "per_second";
     const isNew = editing === "new";
-    const displayedTranscriptionModel = isNew ? transcriptionModel : editing && editing !== "new" ? editing.model : transcriptionModel;
+    const currentEditing = !isNew && editing ? editing : null;
+    const displayedTranscriptionModel = currentEditing ? currentEditing.model : transcriptionModel;
     const initial = isNew
-        ? { capability: "image", operation: "generate", billingMode: "per_item", credits: 0, unitCredits: 1, charsPerSecond: 5, format: "*", priority: 0, enabled: true, useImageConditions: false, videoTiers: [] }
+        ? { capability: "video", operation: "generate", billingMode: "per_second", credits: 0, unitCredits: 1, charsPerSecond: 5, format: "*", priority: 0, enabled: true, useImageConditions: false, videoTiers: [] }
         : editing
           ? {
                 ...editing,
@@ -269,13 +469,13 @@ function RuleDrawer({ editing, models, services, channels, onClose, onSaved }: {
         }
     };
     return (
-        <Drawer title={isNew ? "新增计费规则" : `编辑计费规则 #${editing && editing !== "new" ? editing.ruleNumber : ""}`} open={Boolean(editing)} onClose={onClose} width={500} destroyOnHidden>
+        <Drawer title={isNew ? "新增计费规则" : `编辑计费规则 #${currentEditing ? currentEditing.ruleNumber : ""}`} open={Boolean(editing)} onClose={onClose} width={500} destroyOnHidden>
             {editing ? (
                 <Form form={form} key={isNew ? "new" : editing.id} layout="vertical" initialValues={initial} onFinish={save}>
                     <Form.Item name="capability" label="能力" rules={[{ required: true }]}>
                         <Select
                             disabled={!isNew}
-                            options={Object.entries(names).map(([value, label]) => ({ value, label }))}
+                            options={modelBillingCapabilities.map(([value, label]) => ({ value, label }))}
                             onChange={(value: keyof typeof names) => {
                                 const isTranscriptionCapability = value === "transcription";
                                 const operation = isTranscriptionCapability ? "transcription" : operations[value][0].value;

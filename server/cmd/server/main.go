@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -25,11 +28,23 @@ type config struct {
 	cookieName       string
 	cookieSecure     bool
 	sessionTTL       time.Duration
+	jwtSecret        []byte
 	channels         []platformChannel
 	channelKey       []byte
 	deepgramKey      string
 	deepgramModel    string
 	deepgramLanguage string
+	smtpHost         string
+	smtpPort         int
+	smtpUsername     string
+	smtpPassword     string
+	smtpFromEmail    string
+	smtpFromName     string
+	paymentPublicURL string
+	epayAPIURL       string
+	epayPID          string
+	epayKey          string
+	epaySiteName     string
 }
 
 type platformChannel struct {
@@ -92,6 +107,12 @@ func main() {
 	if err := loadDotenv(".env"); err != nil {
 		panic(err)
 	}
+	if _, err := ensureJWTSecret(".env"); err != nil {
+		panic(err)
+	}
+	if _, err := ensureChannelEncryptionKey(".env"); err != nil {
+		panic(err)
+	}
 	config, err := loadConfig()
 	if err != nil {
 		panic(err)
@@ -109,6 +130,9 @@ func main() {
 	}
 
 	app := &app{config: config, db: db, authLimiter: newAuthRateLimiter()}
+	if err := app.refundCompletedDetailPlanningOrders(context.Background()); err != nil {
+		panic(err)
+	}
 	if err := app.ensureDefaultDeepgramChannel(context.Background()); err != nil {
 		panic(err)
 	}
@@ -160,6 +184,10 @@ func loadConfig() (config, error) {
 	secure, err := strconv.ParseBool(valueOr("SESSION_COOKIE_SECURE", "false"))
 	if err != nil {
 		return config{}, errors.New("SESSION_COOKIE_SECURE must be true or false")
+	}
+	smtpPort, err := strconv.Atoi(valueOr("SMTP_PORT", "465"))
+	if err != nil || smtpPort < 1 || smtpPort > 65535 {
+		return config{}, errors.New("SMTP_PORT must be a valid port")
 	}
 	channels := []platformChannel{}
 	modelProtocols := map[string]string{}
@@ -213,19 +241,142 @@ func loadConfig() (config, error) {
 			channels = append(channels, channel)
 		}
 	}
-	keySource := valueOr("CHANNEL_ENCRYPTION_KEY", databaseURL)
+	keySource := strings.TrimSpace(os.Getenv("CHANNEL_ENCRYPTION_KEY"))
+	if keySource == "" {
+		return config{}, errors.New("CHANNEL_ENCRYPTION_KEY is required")
+	}
 	keyHash := sha256.Sum256([]byte(keySource))
+	jwtSource := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if jwtSource == "" {
+		return config{}, errors.New("JWT_SECRET is required")
+	}
+	jwtHash := sha256.Sum256([]byte(jwtSource))
 	return config{
-		databaseURL: databaseURL,
-		cookieName: valueOr("SESSION_COOKIE_NAME", "new_canvas_session"),
-		cookieSecure: secure,
-		sessionTTL: time.Duration(days) * 24 * time.Hour,
-		channels: channels,
-		channelKey: keyHash[:],
+		databaseURL:      databaseURL,
+		cookieName:       valueOr("SESSION_COOKIE_NAME", "new_canvas_session"),
+		cookieSecure:     secure,
+		sessionTTL:       time.Duration(days) * 24 * time.Hour,
+		jwtSecret:        jwtHash[:],
+		channels:         channels,
+		channelKey:       keyHash[:],
 		deepgramKey:      strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY")),
 		deepgramModel:    valueOr("DEEPGRAM_MODEL", "nova-3"),
 		deepgramLanguage: valueOr("DEEPGRAM_LANGUAGE", "zh"),
+		smtpHost:         strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		smtpPort:         smtpPort,
+		smtpUsername:     strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
+		smtpPassword:     strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
+		smtpFromEmail:    strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
+		smtpFromName:     valueOr("SMTP_FROM_NAME", "new-canvas"),
+		paymentPublicURL: strings.TrimRight(strings.TrimSpace(os.Getenv("PAYMENT_PUBLIC_BASE_URL")), "/"),
+		epayAPIURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("EPAY_API_URL")), "/"),
+		epayPID:          strings.TrimSpace(os.Getenv("EPAY_PID")),
+		epayKey:          strings.TrimSpace(os.Getenv("EPAY_KEY")),
+		epaySiteName:     valueOr("EPAY_SITE_NAME", "new-canvas"),
 	}, nil
+}
+
+func ensureJWTSecret(path string) (string, error) {
+	if secret := strings.TrimSpace(os.Getenv("JWT_SECRET")); secret != "" {
+		return secret, nil
+	}
+	secret, err := generateJWTSecret()
+	if err != nil {
+		return "", err
+	}
+	if err := persistEnvValue(path, "JWT_SECRET", secret); err != nil {
+		return "", err
+	}
+	if err := os.Setenv("JWT_SECRET", secret); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+func ensureChannelEncryptionKey(path string) (string, error) {
+	if secret := strings.TrimSpace(os.Getenv("CHANNEL_ENCRYPTION_KEY")); secret != "" {
+		return secret, nil
+	}
+	secret, err := generateJWTSecret()
+	if err != nil {
+		return "", err
+	}
+	if err := persistEnvValue(path, "CHANNEL_ENCRYPTION_KEY", secret); err != nil {
+		return "", err
+	}
+	if err := os.Setenv("CHANNEL_ENCRYPTION_KEY", secret); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+func generateJWTSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func persistEnvValue(path, key, value string) error {
+	lines := []string{}
+	replaced := false
+	if file, err := os.Open(path); err == nil {
+		scanner := bufio.NewScanner(file)
+		for scanner.Scan() {
+			line := scanner.Text()
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				lines = append(lines, line)
+				continue
+			}
+			existingKey, _, found := strings.Cut(line, "=")
+			if found && strings.TrimSpace(existingKey) == key {
+				lines = append(lines, key+"="+value)
+				replaced = true
+				continue
+			}
+			lines = append(lines, line)
+		}
+		if err := scanner.Err(); err != nil {
+			file.Close()
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !replaced {
+		lines = append(lines, key+"="+value)
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
+	if _, err := tmp.WriteString(strings.Join(lines, "\n")); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 func valueOr(key, fallback string) string {

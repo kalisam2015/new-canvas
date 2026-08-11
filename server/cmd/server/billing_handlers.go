@@ -168,3 +168,28 @@ func (a *app) generationAccess(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"allowed": balance >= credits, "reason": map[bool]string{true: "", false: "insufficient"}[balance >= credits], "credits": displayCredit(credits), "balance": displayCredit(balance)})
 }
+
+func (a *app) generationReady(c *gin.Context) {
+	if _, ok := a.currentUser(c); !ok {
+		failCode(c, http.StatusUnauthorized, "AUTH_REQUIRED", "请先登录")
+		return
+	}
+	capability := strings.TrimSpace(c.Query("capability"))
+	model := strings.TrimSpace(c.Query("model"))
+	if separator := strings.Index(model, "::"); separator >= 0 {
+		model = strings.TrimSpace(model[separator+2:])
+	}
+	if !validCapability(capability) || model == "" {
+		fail(c, http.StatusBadRequest, "执行模型或能力无效")
+		return
+	}
+	if _, ok := a.findPlatformChannel(c, model, capability); !ok {
+		failCode(c, http.StatusForbidden, "MODEL_UNAVAILABLE", "“"+model+"”未配置可用的"+capabilityLabel(capability)+"渠道，暂不能开始")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"allowed": true})
+}
+
+func capabilityLabel(value string) string {
+	return map[string]string{"image": "生图", "video": "生视频", "video-analysis": "视频理解", "text": "文本", "audio": "音频", "transcription": "语音识别"}[value]
+}

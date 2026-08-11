@@ -2,9 +2,10 @@ import axios from "axios";
 
 import { buildApiUrl, modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
-import { dataUrlToFile } from "@/lib/image-utils";
+import { dataUrlToFile, readImageMeta } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
+import { getSystemPromptContent } from "@/services/api/system-prompts";
 import type { ReferenceImage } from "@/types/image";
 
 export type AiTextMessage = {
@@ -92,7 +93,7 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; builtinPromptKey?: string; featureOrderId?: string; finalFeatureOrder?: boolean };
 
 const QUALITY_BASE: Record<string, number> = {
     low: 1024,
@@ -126,6 +127,15 @@ function normalizeQuality(quality: string) {
 /** Only "transparent" is forwarded; any other value (incl. empty) means keep the default opaque background. */
 function normalizeBackground(background: string | undefined) {
     return background?.trim().toLowerCase() === "transparent" ? "transparent" : undefined;
+}
+
+function assertImageRequestSupport(model: string, background: string | undefined) {
+    if (background && model.trim().toLowerCase() === "gpt-image-2") throw new Error("gpt-image-2 不支持透明背景");
+}
+
+async function withBuiltinImagePrompt(prompt: string, key = "image.default") {
+    const builtin = await getSystemPromptContent(key).catch(() => "");
+    return [prompt.trim(), builtin].filter(Boolean).join("\n\n");
 }
 
 /** Map "quality + ratio" to an explicit pixel dimension like "3840x2160". */
@@ -188,6 +198,7 @@ function resolveRequestSize(quality: string | undefined, size: string) {
     if (!value || value.toLowerCase() === "auto") return undefined;
     const dimensions = parseImageDimensions(value);
     if (dimensions) {
+        if (value === "800x800") return value;
         validateImageSize(dimensions.width, dimensions.height);
         return `${dimensions.width}x${dimensions.height}`;
     }
@@ -216,14 +227,16 @@ function closestGeminiAspectRatio(value: string) {
 }
 
 function resolveGeminiImageSize(quality: string, dimensions: { width: number; height: number } | null) {
+    if (dimensions) {
+        const edge = Math.max(dimensions.width, dimensions.height);
+        if (edge <= 768) return "512";
+        if (edge <= 1536) return "1K";
+        if (edge <= 3072) return "2K";
+        return "4K";
+    }
     const normalizedQuality = normalizeQuality(quality);
     if (normalizedQuality) return GEMINI_IMAGE_SIZE_BY_QUALITY[normalizedQuality];
-    if (!dimensions) return undefined;
-    const edge = Math.max(dimensions.width, dimensions.height);
-    if (edge <= 768) return "512";
-    if (edge <= 1536) return "1K";
-    if (edge <= 3072) return "2K";
-    return "4K";
+    return undefined;
 }
 
 function supportsGeminiImageSize(model: string) {
@@ -258,6 +271,43 @@ function parseImagePayload(payload: ImageApiResponse) {
     return images;
 }
 
+function resolveUpstreamImageSize(requestedSize: string | undefined) {
+    // 800x800 is a UI output preset. Reuse the provider's proven 1:1 request size, then downscale without losing content.
+    return requestedSize === "800x800" ? "1024x1024" : requestedSize;
+}
+
+async function resizeSquareResultsTo800<T extends { dataUrl: string }>(images: T[], requestedSize: string | undefined) {
+    if (requestedSize !== "800x800") return images;
+    return Promise.all(
+        images.map(async (image) => {
+            try {
+                const dataUrl = await imageToDataUrl({ dataUrl: image.dataUrl });
+                const { width, height } = await readImageMeta(dataUrl);
+                if (width === 800 && height === 800) return image;
+                // Only scale square output: never crop, stretch, or pad a result that violates the requested ratio.
+                if (width !== height) return image;
+                const source = new Image();
+                await new Promise<void>((resolve, reject) => {
+                    source.onload = () => resolve();
+                    source.onerror = () => reject(new Error("无法读取生成图片"));
+                    source.src = dataUrl;
+                });
+                const canvas = document.createElement("canvas");
+                canvas.width = 800;
+                canvas.height = 800;
+                const context = canvas.getContext("2d");
+                if (!context) return image;
+                context.imageSmoothingEnabled = true;
+                context.imageSmoothingQuality = "high";
+                context.drawImage(source, 0, 0, 800, 800);
+                return { ...image, dataUrl: canvas.toDataURL("image/png") };
+            } catch {
+                return image;
+            }
+        }),
+    );
+}
+
 function readAxiosError(error: unknown, fallback: string) {
     if (axios.isCancel(error)) return "请求已取消";
     if (axios.isAxiosError<{ error?: { message?: string }; msg?: string; code?: number }>(error)) {
@@ -284,12 +334,14 @@ function aiApiUrl(config: AiConfig, path: string) {
     return `/api/generations/${capability}/proxy?path=${encodeURIComponent(path)}`;
 }
 
-function aiHeaders(config: AiConfig, contentType?: string) {
+function aiHeaders(config: AiConfig, contentType?: string, featureOrderId?: string, finalFeatureOrder?: boolean) {
     return {
         "X-Platform-Model": modelOptionName(config.model),
         "X-Platform-Protocol": config.apiFormat,
         "X-Idempotency-Key": nanoid(),
         ...(contentType ? { "Content-Type": contentType } : {}),
+        ...(featureOrderId ? { "X-Image-Feature-Order-ID": featureOrderId } : {}),
+        ...(finalFeatureOrder ? { "X-Image-Feature-Final": "true" } : {}),
     };
 }
 
@@ -451,7 +503,7 @@ function consumeResponseStreamText(state: ResponseStreamState, text: string, onD
 async function requestStreamingResponse(config: AiConfig, body: Record<string, unknown>, onDelta?: (text: string) => void, options?: RequestOptions): Promise<ToolResponseResult> {
     const response = await fetch(aiApiUrl(config, "/responses"), {
         method: "POST",
-        headers: { ...aiHeaders(config, "application/json"), Accept: "text/event-stream" },
+        headers: { ...aiHeaders(config, "application/json", options?.featureOrderId), Accept: "text/event-stream" },
         body: JSON.stringify({ ...body, stream: true }),
         signal: options?.signal,
     });
@@ -558,7 +610,7 @@ function toGeminiToolOptions(tools: ResponseFunctionTool[], toolChoice: ToolChoi
 async function requestGeminiStreamingResponse(config: AiConfig, body: Record<string, unknown>, onDelta?: (text: string) => void, options?: RequestOptions): Promise<ToolResponseResult> {
     const response = await fetch(geminiProxyApiUrl(config, "streamGenerateContent", "text"), {
         method: "POST",
-        headers: geminiHeaders(config),
+        headers: { ...geminiHeaders(config), ...(options?.featureOrderId ? { "X-Image-Feature-Order-ID": options.featureOrderId } : {}) },
         body: JSON.stringify(body),
         signal: options?.signal,
     });
@@ -649,7 +701,7 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
             ...toGeminiBody(config, [{ role: "user", content: prompt }], { generationConfig: { responseModalities: ["TEXT", "IMAGE"], ...resolveGeminiImageConfig(config) } }),
             contents: [{ role: "user", parts }],
         },
-        { headers: geminiHeaders(config), signal: options?.signal },
+        { headers: { ...geminiHeaders(config), ...(options?.featureOrderId ? { "X-Image-Feature-Order-ID": options.featureOrderId } : {}), ...(options?.finalFeatureOrder ? { "X-Image-Feature-Final": "true" } : {}) }, signal: options?.signal },
     );
     return parseGeminiImagePayload(response.data);
 }
@@ -673,38 +725,41 @@ function parseGeminiImagePayload(payload: GeminiPayload) {
 export async function requestGeneration(config: AiConfig, prompt: string, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
+    const requestPrompt = await withBuiltinImagePrompt(prompt, options?.builtinPromptKey || "image.default");
     const script = resolveModelScript(config, config.model || config.imageModel);
     if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (requestConfig.apiFormat === "gemini") {
         try {
-            return await requestGeminiImages(requestConfig, prompt, [], n, options);
+            return resizeSquareResultsTo800(await requestGeminiImages(requestConfig, requestPrompt, [], n, options), config.size.trim());
         } catch (error) {
             throw new Error(readAxiosError(error, "请求失败"));
         }
     }
     const quality = normalizeQuality(config.quality);
     const requestSize = resolveRequestSize(quality, config.size);
+    const upstreamSize = resolveUpstreamImageSize(requestSize);
     const background = normalizeBackground(config.background);
+    assertImageRequestSupport(requestConfig.model, background);
+    const body = {
+        model: requestConfig.model,
+        prompt: withSystemPrompt(requestConfig, requestPrompt),
+        n,
+        ...(quality ? { quality } : {}),
+        ...(upstreamSize ? { size: upstreamSize } : {}),
+        ...(background ? { background } : {}),
+        ...(requestConfig.model.trim().toLowerCase() === "gpt-image-2" ? {} : { response_format: "b64_json" }),
+        output_format: IMAGE_OUTPUT_FORMAT,
+    };
     try {
         const response = await axios.post<ImageApiResponse>(
             aiApiUrl(requestConfig, "/images/generations"),
+            body,
             {
-                model: requestConfig.model,
-                prompt: withSystemPrompt(requestConfig, prompt),
-                n,
-                ...(quality ? { quality } : {}),
-                ...(requestSize ? { size: requestSize } : {}),
-                ...(background ? { background } : {}),
-                response_format: "b64_json",
-                output_format: IMAGE_OUTPUT_FORMAT,
-            },
-            {
-                headers: aiHeaders(requestConfig, "application/json"),
+                headers: aiHeaders(requestConfig, "application/json", options?.featureOrderId, options?.finalFeatureOrder),
                 signal: options?.signal,
             },
         );
-        const images = parseImagePayload(response.data);
-        return images;
+        return resizeSquareResultsTo800(parseImagePayload(response.data), requestSize);
     } catch (error) {
         throw new Error(readAxiosError(error, "请求失败"));
     }
@@ -718,31 +773,33 @@ export function imageBillingParameters(config: Pick<AiConfig, "quality" | "size"
 export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], mask?: ReferenceImage, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
-    const requestPrompt = buildImageReferencePromptText(prompt, references);
+    const requestPrompt = await withBuiltinImagePrompt(buildImageReferencePromptText(prompt, references), options?.builtinPromptKey || "image.default");
     const script = resolveModelScript(config, config.model || config.imageModel);
     if (script) throw new Error("平台额度模式暂不支持浏览器自定义模型脚本");
     if (requestConfig.apiFormat === "gemini") {
         if (mask) throw new Error("Gemini 调用格式暂不支持蒙版编辑");
         try {
-            return await requestGeminiImages(requestConfig, requestPrompt, references, n, options);
+            return resizeSquareResultsTo800(await requestGeminiImages(requestConfig, requestPrompt, references, n, options), config.size.trim());
         } catch (error) {
             throw new Error(readAxiosError(error, "请求失败"));
         }
     }
     const quality = normalizeQuality(config.quality);
     const requestSize = resolveRequestSize(quality, config.size);
+    const upstreamSize = resolveUpstreamImageSize(requestSize);
     const background = normalizeBackground(config.background);
+    assertImageRequestSupport(requestConfig.model, background);
     const formData = new FormData();
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));
     formData.set("n", String(n));
-    formData.set("response_format", "b64_json");
+    if (requestConfig.model.trim().toLowerCase() !== "gpt-image-2") formData.set("response_format", "b64_json");
     formData.set("output_format", IMAGE_OUTPUT_FORMAT);
     if (quality) {
         formData.set("quality", quality);
     }
-    if (requestSize) {
-        formData.set("size", requestSize);
+    if (upstreamSize) {
+        formData.set("size", upstreamSize);
     }
     if (background) {
         formData.set("background", background);
@@ -752,9 +809,8 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     if (mask) formData.set("mask", dataUrlToFile(mask));
 
     try {
-        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal });
-        const images = parseImagePayload(response.data);
-        return images;
+        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig, undefined, options?.featureOrderId, options?.finalFeatureOrder), signal: options?.signal });
+        return resizeSquareResultsTo800(parseImagePayload(response.data), requestSize);
     } catch (error) {
         throw new Error(readAxiosError(error, "请求失败"));
     }

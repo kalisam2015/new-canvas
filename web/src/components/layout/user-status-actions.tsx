@@ -1,12 +1,10 @@
 import type { CSSProperties } from "react";
-import { BadgeDollarSign, BookOpen, CircleDollarSign, History, Keyboard, LogOut, Network, Puzzle, ReceiptText, SlidersHorizontal, UserRound, UsersRound } from "lucide-react";
+import { CircleDollarSign, Keyboard, LogOut, Puzzle, ReceiptText, Settings2, SlidersHorizontal, UserRound } from "lucide-react";
 import { App, Avatar, Button, Dropdown } from "antd";
 import { useNavigate } from "react-router-dom";
 
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import { GitHubLink } from "@/components/layout/github-link";
-import { VersionReleaseModal } from "@/components/layout/version-release-modal";
-import { DOCS_URL } from "@/constant/env";
 import { cn } from "@/lib/utils";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -36,7 +34,6 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const naturalIconClass = "inline-flex size-7 shrink-0 items-center justify-center text-stone-600 transition hover:text-stone-950 dark:text-stone-300 dark:hover:text-white [&_svg]:size-4";
     const iconStyle: CSSProperties | undefined = variant === "canvas" ? { color: canvasTheme.node.text } : undefined;
-    const versionStyle = iconStyle;
     const gitHubClassName = "size-7 text-base";
     const gitHubStyle = iconStyle;
 
@@ -58,19 +55,22 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
                 </button>
             ) : null}
             {showConfig ? (
-                <button type="button" className={naturalIconClass} style={iconStyle} onClick={() => openConfigDialog(false, "preferences")} aria-label="配置与用户偏好" title="配置与用户偏好">
+                <button
+                    type="button"
+                    className={naturalIconClass}
+                    style={iconStyle}
+                    onClick={() => (user ? openConfigDialog(false, "preferences") : openAuthDialog())}
+                    aria-label="配置与用户偏好"
+                    title="配置与用户偏好"
+                >
                     <SlidersHorizontal className="size-4" />
                 </button>
             ) : null}
-            <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className={naturalIconClass} style={iconStyle} aria-label="文档" title="文档">
-                <BookOpen className="size-4" />
-            </a>
             <AnimatedThemeToggler theme={theme} onThemeChange={setTheme} className={naturalIconClass} style={iconStyle} aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"} title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"} />
-            <VersionReleaseModal style={versionStyle} />
             <GitHubLink className={cn("bg-transparent hover:bg-transparent dark:hover:bg-transparent", gitHubClassName)} style={gitHubStyle} />
             {ready ? user ? (
                 <Dropdown
-                    menu={{ items: [{ key: "profile", icon: <UserRound className="size-4" />, label: "个人中心", onClick: openAccountDialog }, { key: "usage", icon: <ReceiptText className="size-4" />, label: "使用日志", onClick: () => navigate("/usage") }, { key: "recharge", icon: <CircleDollarSign className="size-4" />, label: "额度充值", onClick: openRechargeDialog }, ...(user.role === "admin" ? [{ key: "users", icon: <UsersRound className="size-4" />, label: "用户管理", onClick: () => navigate("/admin/users") }, { key: "channels", icon: <Network className="size-4" />, label: "渠道管理", onClick: () => navigate("/admin/channels") }, { key: "billing", icon: <BadgeDollarSign className="size-4" />, label: "计费管理", onClick: () => navigate("/admin/billing") }, { key: "audit", icon: <History className="size-4" />, label: "审计中心", onClick: () => navigate("/admin/audit") }] : []), { type: "divider" }, { key: "logout", icon: <LogOut className="size-4" />, label: "退出登录", onClick: () => void signOut() }] }}
+                    menu={{ items: [{ key: "profile", icon: <UserRound className="size-4" />, label: "个人中心", onClick: openAccountDialog }, { key: "usage", icon: <ReceiptText className="size-4" />, label: "使用日志", onClick: () => navigate("/usage") }, { key: "recharge", icon: <CircleDollarSign className="size-4" />, label: "额度充值", onClick: openRechargeDialog }, ...(user.role === "admin" ? [{ key: "admin", icon: <Settings2 className="size-4" />, label: "管理系统", onClick: () => navigate("/admin") }] : []), { type: "divider" }, { key: "logout", icon: <LogOut className="size-4" />, label: "退出登录", onClick: () => void signOut() }] }}
                     trigger={["click"]}
                 >
                     <button type="button" className={naturalIconClass} style={iconStyle} aria-label="账户菜单" title={user.displayName}>

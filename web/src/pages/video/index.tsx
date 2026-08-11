@@ -15,7 +15,7 @@ import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceRatio, seedanceRefe
 import { deleteStoredMedia, resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { createVideoGenerationTask, pollVideoGenerationTask, storeGeneratedVideo, videoBillingParameters, type VideoGenerationTask } from "@/services/api/video";
-import { useGenerationAccess } from "@/hooks/use-generation-access";
+import { completeImageFeatureOrder, getFeatureAccess, getGenerationOrder, getGenerationReady, startImageFeatureOrder } from "@/services/api/billing";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
 import { modelOptionLabel, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
@@ -36,7 +36,7 @@ type GeneratedVideo = {
 
 type GenerationResult = {
     id: string;
-    status: "pending" | "success" | "failed";
+    status: "pending" | "success" | "failed" | "recovering";
     video?: GeneratedVideo;
     error?: string;
 };
@@ -79,7 +79,6 @@ export default function VideoPage() {
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const ensureGenerationAccess = useGenerationAccess();
     const addAsset = useAssetStore((state) => state.addAsset);
     const [prompt, setPrompt] = useState("");
     const [references, setReferences] = useState<ReferenceImage[]>([]);
@@ -202,8 +201,16 @@ export default function VideoPage() {
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "视频生成参数无效" });
             return;
         }
-        if (!(await ensureGenerationAccess("video", snapshot.config.model, videoBillingParameters(snapshot.config)))) {
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "需要登录或账户额度不足" });
+        let featureOrderId = "";
+        try {
+            await getGenerationReady("video", snapshot.config.model);
+            const access = await getFeatureAccess("video.generate");
+            const requestedCount = access.billingMode === "per_second" ? Math.max(1, Math.round(videoBillingParameters(snapshot.config).duration)) : 1;
+            featureOrderId = (await startImageFeatureOrder("video.generate", requestedCount, nanoid())).id;
+        } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : "视频功能价格未配置";
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: errorMessage });
+            message.error(errorMessage);
             return;
         }
         setElapsedMs(0);
@@ -214,16 +221,20 @@ export default function VideoPage() {
         const batchStartedAt = performance.now();
         setStartedAt(batchStartedAt);
         try {
-            const task = await createVideoGenerationTask(snapshot.config, snapshot.text, snapshot.references, snapshot.videoReferences, snapshot.audioReferences);
+            const task = await createVideoGenerationTask(snapshot.config, snapshot.text, snapshot.references, snapshot.videoReferences, snapshot.audioReferences, { featureOrderId });
             const log = buildLog({ prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "生成中", task });
             await saveLog(log, false);
             void pollGenerationLog(log, snapshot.config, agentTaskId);
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : "生成失败";
-            setResults([{ id: nanoid(), status: "failed", error: errorMessage }]);
+            const order = await getGenerationOrder(featureOrderId).catch(() => undefined);
+            const awaitingResult = order?.status === "submitted" || order?.status === "processing" || (order?.status === "completed" && (order.successfulCount || 0) > 0);
+            const displayMessage = awaitingResult ? "上游已接收或完成本次生成，当前页面未取得视频结果。请不要重复生成，可在使用日志查看订单状态。" : errorMessage;
+            setResults([{ id: nanoid(), status: awaitingResult ? "recovering" : "failed", error: displayMessage }]);
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", successCount: 0, failCount: 1, error: errorMessage });
-            await saveLog(buildLog({ prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: performance.now() - batchStartedAt, status: "失败", error: errorMessage }));
-            message.error(errorMessage);
+            await saveLog(buildLog({ prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: performance.now() - batchStartedAt, status: awaitingResult ? "生成中" : "失败", error: displayMessage }));
+            awaitingResult ? message.warning(displayMessage) : message.error(errorMessage);
+            await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
             setRunning(false);
         }
     };
@@ -369,6 +380,10 @@ export default function VideoPage() {
                         mimeType: stored.mimeType,
                     };
                     setResults([{ id: nextVideo.id, status: "success", video: nextVideo }]);
+                    if (log.task.featureOrderId) {
+                        const duration = Math.max(1, Math.round(videoBillingParameters(taskConfig).duration));
+                        await completeImageFeatureOrder(log.task.featureOrderId, duration).catch(() => undefined);
+                    }
                     if (agentTaskId) updateAgentTask(agentTaskId, { status: "succeeded", successCount: 1, failCount: 0, error: undefined });
                     await saveLog({ ...log, status: "成功", durationMs: nextVideo.durationMs, video: nextVideo, error: undefined });
                     message.success("视频已生成");
@@ -384,6 +399,7 @@ export default function VideoPage() {
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", successCount: 0, failCount: 1, error: errorMessage });
             await saveLog({ ...log, status: "失败", durationMs: Date.now() - log.createdAt, error: errorMessage });
             message.error(errorMessage);
+            if (log.task.featureOrderId) await completeImageFeatureOrder(log.task.featureOrderId, 0).catch(() => undefined);
         } finally {
             activeLogIdsRef.current.delete(log.id);
             if (!activeLogIdsRef.current.size) {
@@ -576,7 +592,7 @@ export default function VideoPage() {
                         </div>
                         {results.length ? (
                             <div className="grid gap-4">
-                                {results.map((result) => (result.status === "success" && result.video ? <ResultVideoCard key={result.id} video={result.video} onDownload={downloadVideo} onSaveAsset={saveResultToAssets} /> : result.status === "failed" ? <FailedVideoCard key={result.id} error={result.error || "生成失败"} onRetry={retryResult} /> : <PendingVideoCard key={result.id} />))}
+                                {results.map((result) => (result.status === "success" && result.video ? <ResultVideoCard key={result.id} video={result.video} onDownload={downloadVideo} onSaveAsset={saveResultToAssets} /> : result.status === "recovering" ? <RecoveredVideoCard key={result.id} detail={result.error} /> : result.status === "failed" ? <FailedVideoCard key={result.id} error={result.error || "生成失败"} onRetry={retryResult} /> : <PendingVideoCard key={result.id} />))}
                             </div>
                         ) : (
                             <div className="flex min-h-[320px] flex-col items-center justify-center rounded-lg border border-dashed border-stone-300 text-center dark:border-stone-700 lg:min-h-[560px]">
@@ -681,6 +697,19 @@ function FailedVideoCard({ error, onRetry }: { error: string; onRetry: () => voi
                 <Button size="small" danger onClick={onRetry}>
                     重试
                 </Button>
+            </div>
+        </div>
+    );
+}
+
+function RecoveredVideoCard({ detail }: { detail?: string }) {
+    return (
+        <div className="overflow-hidden rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/20">
+            <div className="flex aspect-video flex-col items-center justify-center gap-3 p-5 text-center">
+                <div className="text-sm font-medium text-amber-700 dark:text-amber-300">结果待恢复</div>
+                <Typography.Paragraph ellipsis={{ rows: 4 }} className="!mb-0 !text-xs !text-amber-700 dark:!text-amber-300">
+                    {detail || "任务已提交，正在确认生成结果。"}
+                </Typography.Paragraph>
             </div>
         </div>
     );

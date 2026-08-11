@@ -6,6 +6,8 @@ import { getAdminAuditLogs, type AdminAuditLog } from "@/services/api/billing";
 
 const actionNames: Record<string, string> = { "user.update": "用户设置修改", "pricing.create": "创建计费规则", "pricing.update": "修改计费规则", "channel.create": "创建渠道", "channel.update": "修改渠道", "channel.delete": "删除渠道" };
 const targetNames: Record<string, string> = { user: "用户", payment_order: "支付订单", pricing_rule: "计费规则", platform_channel: "渠道" };
+actionNames["settings.update"] = "修改系统设置";
+targetNames.app_setting = "系统设置";
 const formatTime = (value: string) => new Date(value).toLocaleString("zh-CN", { hour12: false });
 
 export default function AdminAuditPage() {

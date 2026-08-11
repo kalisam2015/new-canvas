@@ -6,7 +6,7 @@ import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig } from "@/stores/use-config-store";
 import type { AudioTimeline } from "@/types/canvas";
 
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; featureOrderId?: string };
 export type GeneratedAudio = { blob: Blob; timeline?: AudioTimeline };
 
 export function audioBillingParameters(config: Pick<AiConfig, "audioFormat">, prompt = "") {
@@ -17,12 +17,13 @@ function aiApiUrl(config: AiConfig, path: string) {
     return `/api/generations/audio/proxy?path=${encodeURIComponent(path)}`;
 }
 
-function aiHeaders(config: AiConfig) {
+function aiHeaders(config: AiConfig, featureOrderId?: string) {
     return {
         "X-Platform-Model": modelOptionName(config.model),
         "X-Platform-Protocol": config.apiFormat,
         "X-Idempotency-Key": nanoid(),
         "Content-Type": "application/json",
+        ...(featureOrderId ? { "X-Image-Feature-Order-ID": featureOrderId } : {}),
     };
 }
 
@@ -46,7 +47,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, o
                 speed: Number(normalizeAudioSpeedValue(config.audioSpeed)),
                 ...(instructions ? { instructions } : {}),
             },
-            { headers: aiHeaders(requestConfig), responseType: "blob", signal: options?.signal },
+            { headers: aiHeaders(requestConfig, options?.featureOrderId), responseType: "blob", signal: options?.signal },
         );
         await assertAudioBlob(response.data);
         return { blob: response.data.type.startsWith("audio/") ? response.data : new Blob([response.data], { type: audioMimeType(format) }) };

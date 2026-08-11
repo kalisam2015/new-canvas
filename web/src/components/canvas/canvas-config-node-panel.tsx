@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { Image as ImageIcon, LoaderCircle, MessageSquare, Music2, Play, Settings2, Square, Video } from "lucide-react";
+import { ArrowLeftRight, Image as ImageIcon, LoaderCircle, MessageSquare, Music2, Play, Settings2, Square, Video } from "lucide-react";
 import { Button, Segmented } from "antd";
 
 import { ModelPicker } from "@/components/model-picker";
@@ -10,31 +10,35 @@ import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasTextSettingsPopover } from "./canvas-text-settings-popover";
-import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
+import type { NodeGenerationInput } from "./canvas-node-generation";
+import type { CanvasGenerationMode, CanvasImageWorkMode, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
 
 type CanvasConfigNodePanelProps = {
     node: CanvasNodeData;
     isRunning: boolean;
     inputSummary: { textCount: number; imageCount: number; videoCount: number; audioCount: number };
+    imageInputs: NodeGenerationInput[];
     onConfigChange: (nodeId: string, patch: Partial<CanvasNodeMetadata>) => void;
+    onSwapImageInputs: (nodeId: string) => void;
     onGenerate: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
     onComposerToggle: () => void;
 };
 
-export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigChange, onGenerate, onStop, onComposerToggle }: CanvasConfigNodePanelProps) {
+export function CanvasConfigNodePanel({ node, isRunning, inputSummary, imageInputs, onConfigChange, onSwapImageInputs, onGenerate, onStop, onComposerToggle }: CanvasConfigNodePanelProps) {
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const mode = node.metadata?.generationMode || "image";
+    const imageGenerationMode = node.metadata?.imageGenerationMode || "normal";
     const config = buildNodeConfig(globalConfig, node, mode);
     const chipStyle = { background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.text };
     const hasAnyInput = Boolean(inputSummary.textCount || inputSummary.imageCount || inputSummary.videoCount || inputSummary.audioCount);
     const hasComposerContent = Boolean((node.metadata?.composerContent ?? node.metadata?.prompt ?? "").trim());
-    const canGenerate = hasComposerContent || (mode === "audio" ? inputSummary.textCount > 0 : hasAnyInput);
+    const canGenerate = mode === "image" && imageGenerationMode === "competitor" ? inputSummary.imageCount >= 2 : hasComposerContent || (mode === "audio" ? inputSummary.textCount > 0 : hasAnyInput);
 
     return (
-        <div className="flex h-full w-full cursor-move flex-col px-3 pb-3 pt-7 text-sm" style={{ color: theme.node.text }} onWheel={(event) => event.stopPropagation()}>
+        <div className="thin-scrollbar flex h-full w-full cursor-move flex-col overflow-y-auto px-3 pb-3 pt-7 text-sm" style={{ color: theme.node.text }} onWheel={(event) => event.stopPropagation()}>
             <div className="mb-2 flex items-center justify-between gap-3">
                 <div className="shrink-0 text-sm font-semibold">生成配置</div>
                 <div className="cursor-default" onMouseDown={(event) => event.stopPropagation()}>
@@ -96,6 +100,23 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                 </button>
             </div>
 
+            {mode === "image" ? (
+                <div className="mb-2 cursor-default space-y-1.5" onMouseDown={(event) => event.stopPropagation()}>
+                    <Segmented
+                        block
+                        size="small"
+                        className="canvas-config-mode !rounded-md !p-0.5"
+                        value={imageGenerationMode}
+                        onChange={(value) => onConfigChange(node.id, { imageGenerationMode: value as CanvasImageWorkMode })}
+                        options={[
+                            { value: "normal", label: "普通生图" },
+                            { value: "competitor", label: "竞品复刻" },
+                        ]}
+                    />
+                    {imageGenerationMode === "competitor" ? <CompetitorReferenceSlots imageInputs={imageInputs} theme={theme} onSwap={() => onSwapImageInputs(node.id)} /> : null}
+                </div>
+            ) : null}
+
             <div className="mb-2 grid min-w-0 cursor-default grid-cols-[minmax(0,1fr)_148px] items-center gap-2" onMouseDown={(event) => event.stopPropagation()}>
                 <ModelPicker className="canvas-compact-control h-10" config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability={mode} onMissingConfig={() => openConfigDialog(true)} fullWidth />
                 {mode === "video" ? (
@@ -134,6 +155,42 @@ export function CanvasConfigNodePanel({ node, isRunning, inputSummary, onConfigC
                     )}
                 </span>
             </Button>
+        </div>
+    );
+}
+
+function CompetitorReferenceSlots({ imageInputs, theme, onSwap }: { imageInputs: NodeGenerationInput[]; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onSwap: () => void }) {
+    const competitor = imageInputs[0];
+    const product = imageInputs[1];
+    return (
+        <div className="space-y-1.5 text-[11px] leading-4">
+            <div className="opacity-60">按当前角色生成，可点中间图标互换。</div>
+            <div className="grid grid-cols-[minmax(0,1fr)_28px_minmax(0,1fr)] items-center gap-1.5">
+                <CompetitorReferenceSlot label="竞品图" input={competitor} emptyText="未连接第 1 张" theme={theme} />
+                <button
+                    type="button"
+                    className="grid size-7 place-items-center rounded-full border opacity-70 transition hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
+                    style={{ borderColor: theme.node.stroke, background: theme.node.fill, color: theme.node.text }}
+                    disabled={!competitor || !product}
+                    title="互换竞品图和我的商品图"
+                    onClick={onSwap}
+                >
+                    <ArrowLeftRight className="size-3.5" />
+                </button>
+                <CompetitorReferenceSlot label="我的商品图" input={product} emptyText="未连接第 2 张" theme={theme} />
+            </div>
+        </div>
+    );
+}
+
+function CompetitorReferenceSlot({ label, input, emptyText, theme }: { label: string; input?: NodeGenerationInput; emptyText: string; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
+    return (
+        <div className="min-w-0 rounded-md border p-1.5" style={{ borderColor: theme.node.stroke }}>
+            <div className="mb-1 font-medium">{label}</div>
+            <div className="flex min-w-0 items-center gap-1.5">
+                {input?.image?.dataUrl ? <img src={input.image.dataUrl} alt={input.title || label} className="size-7 shrink-0 rounded object-cover" style={{ border: `1px solid ${theme.node.stroke}` }} /> : <div className="size-7 shrink-0 rounded border border-dashed opacity-40" style={{ borderColor: theme.node.stroke }} />}
+                <div className="min-w-0 truncate opacity-70">{input?.title || emptyText}</div>
+            </div>
         </div>
     );
 }

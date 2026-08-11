@@ -18,6 +18,7 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-new_canvas}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-new_canvas}?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
       SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-30}
     depends_on:

@@ -74,6 +74,29 @@ func (a *app) listGenerationOrders(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "pageSize": pageSize})
 }
 
+func (a *app) getGenerationOrder(c *gin.Context) {
+	user, ok := a.currentUser(c)
+	if !ok {
+		failCode(c, http.StatusUnauthorized, "AUTH_REQUIRED", "请先登录")
+		return
+	}
+	var capability, model, status, errorMessage string
+	var credits, successfulCount int64
+	var requestMeta, pricingSnapshot json.RawMessage
+	var createdAt, updatedAt time.Time
+	err := a.db.QueryRow(c, `SELECT capability, model, credits, successful_count, status, request_meta, pricing_snapshot, error_message, created_at, updated_at
+		FROM generation_orders WHERE id=$1 AND user_id=$2`, c.Param("id"), user.ID).
+		Scan(&capability, &model, &credits, &successfulCount, &status, &requestMeta, &pricingSnapshot, &errorMessage, &createdAt, &updatedAt)
+	if err != nil {
+		fail(c, http.StatusNotFound, "生成订单不存在")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"id": c.Param("id"), "capability": capability, "model": model, "credits": displayCredit(credits), "successfulCount": successfulCount,
+		"status": status, "requestMeta": requestMeta, "pricingSnapshot": pricingSnapshot, "errorMessage": errorMessage, "createdAt": createdAt, "updatedAt": updatedAt,
+	})
+}
+
 func (a *app) listGenerationEvents(c *gin.Context) {
 	user, ok := a.currentUser(c)
 	if !ok {

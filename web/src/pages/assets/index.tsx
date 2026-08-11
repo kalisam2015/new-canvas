@@ -1,4 +1,4 @@
-import { Copy, Download, PencilLine, Search, Trash2, Upload } from "lucide-react";
+﻿import { Copy, Download, PencilLine, Search, Trash2, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { App, Button, Card, Drawer, Empty, Form, Image, Input, Modal, Pagination, Select, Space, Tag, Typography } from "antd";
 import { saveAs } from "file-saver";
@@ -192,6 +192,11 @@ export default function AssetsPage() {
                     <div className="mx-auto max-w-5xl text-center">
                         <h1 className="text-4xl font-semibold tracking-tight text-stone-950 dark:text-stone-100">我的资产</h1>
                         <p className="mt-3 text-sm text-stone-500 dark:text-stone-400">收藏常用文本和图片，按类型、标题和标签快速查找。</p>
+                    </div>
+
+
+                    <div className="mx-auto mt-4 max-w-3xl truncate rounded-lg border border-amber-200/60 bg-amber-50/70 px-3 py-1.5 text-center text-xs leading-5 text-amber-900/90 backdrop-blur dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-100/90">
+                        资产保存在当前浏览器本地，清理数据或更换设备可能无法找回，建议定期导出备份或开启 WebDAV 同步。
                     </div>
 
                     <div className="mx-auto mt-8 w-full max-w-2xl">

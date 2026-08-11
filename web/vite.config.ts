@@ -41,8 +41,14 @@ function localPluginsManifest(): Plugin {
 export default defineConfig({
     base: process.env.VITE_BASE || "/",
     plugins: [react(), localPluginsManifest()],
+    build: {
+        target: ["es2018", "safari14"],
+    },
     optimizeDeps: {
         exclude: ["@ffmpeg/ffmpeg"],
+        esbuildOptions: {
+            target: "es2018",
+        },
     },
     resolve: {
         alias: {

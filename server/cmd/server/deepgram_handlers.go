@@ -57,6 +57,15 @@ func (a *app) transcribeMedia(c *gin.Context) {
 		failCode(c, http.StatusServiceUnavailable, "TRANSCRIPTION_UNAVAILABLE", "平台尚未配置 Deepgram 语音转写服务")
 		return
 	}
+	featureOrderID := strings.TrimSpace(c.GetHeader("X-Image-Feature-Order-ID"))
+	if featureOrderID == "" {
+		failCode(c, http.StatusForbidden, "FEATURE_ORDER_REQUIRED", "该功能尚未配置功能价格或未创建功能订单")
+		return
+	}
+	if !a.activeImageFeatureOrder(c, found.ID, featureOrderID, "transcription") {
+		failCode(c, http.StatusForbidden, "FEATURE_ORDER_UNAVAILABLE", "反推视频分镜功能订单不可用")
+		return
+	}
 	idempotencyKey := strings.TrimSpace(c.GetHeader("X-Idempotency-Key"))
 	if idempotencyKey == "" || len(idempotencyKey) > 128 {
 		failCode(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "请求缺少有效的幂等标识")
@@ -92,97 +101,113 @@ func (a *app) transcribeMedia(c *gin.Context) {
 	if header != nil {
 		initialMeta.Format = deepgramContentType(header.Header.Get("Content-Type"), header.Filename)
 	}
-	orderID, err := a.reserveGeneration(c, found, "transcription", channel, idempotencyKey, initialMeta)
-	if err != nil {
-		return
+	orderID := featureOrderID
+	if orderID == "" {
+		reservedOrderID, reserveErr := a.reserveGeneration(c, found, "transcription", channel, idempotencyKey, initialMeta)
+		if reserveErr != nil {
+			return
+		}
+		orderID = reservedOrderID
+	}
+	refundOrder := func(reason string) {
+		if featureOrderID == "" {
+			a.refundGeneration(c, orderID, reason)
+		}
 	}
 	mediaPath, contentType, cleanup, err := stageTranscriptionMedia(c.Request.Context(), file, header, sourceURL)
 	if err != nil {
-		a.refundGeneration(c, orderID, "语音转写媒体准备失败")
+		refundOrder("语音转写媒体准备失败")
 		failCode(c, http.StatusBadRequest, "MEDIA_DURATION_UNAVAILABLE", err.Error())
 		return
 	}
 	defer cleanup()
 	duration, err := probeMediaDuration(c.Request.Context(), mediaPath)
 	if err != nil {
-		a.refundGeneration(c, orderID, "语音转写媒体时长读取失败")
+		refundOrder("语音转写媒体时长读取失败")
 		failCode(c, http.StatusServiceUnavailable, "MEDIA_DURATION_UNAVAILABLE", err.Error())
 		return
 	}
 	media, err := os.Open(mediaPath)
 	if err != nil {
-		a.refundGeneration(c, orderID, "媒体文件读取失败")
+		refundOrder("媒体文件读取失败")
 		fail(c, http.StatusInternalServerError, "媒体文件读取失败")
 		return
 	}
 	defer media.Close()
 
-	if !a.markGenerationProcessing(c, orderID) {
-		a.refundGeneration(c, orderID, "语音转写订单启动失败")
+	if orderID == "" || (featureOrderID == "" && !a.markGenerationProcessing(c, orderID)) {
+		refundOrder("语音转写订单启动失败")
 		fail(c, http.StatusInternalServerError, "语音转写订单启动失败")
 		return
 	}
 
+	if featureOrderID == "" {
 	if err := a.reconcileGenerationDuration(c, orderID, duration); err != nil {
 		if errors.Is(err, errInsufficientCredit) {
 			failCode(c, http.StatusPaymentRequired, "INSUFFICIENT_CREDIT", "实际媒体时长超出余额，未调用 Deepgram，原预扣已退回")
 			return
 		}
-		a.refundGeneration(c, orderID, "语音转写媒体时长结算失败")
+		refundOrder("语音转写媒体时长结算失败")
 		fail(c, http.StatusInternalServerError, "语音转写媒体时长结算失败")
 		return
+	}
 	}
 
 	requestURL := strings.TrimRight(channel.BaseURL, "/") + "/listen?model=" + url.QueryEscape(model) + "&language=" + url.QueryEscape(language) + "&smart_format=true&punctuate=true&utterances=true"
 	request, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, requestURL, media)
 	if err != nil {
-		a.refundGeneration(c, orderID, "语音转写请求创建失败")
+		refundOrder("语音转写请求创建失败")
 		fail(c, http.StatusInternalServerError, "语音转写请求创建失败")
 		return
 	}
 	request.Header.Set("Authorization", "Token "+channel.APIKey)
 	request.Header.Set("Content-Type", contentType)
+	if featureOrderID != "" {
+		a.recordImageFeatureExecution(c, featureOrderID, "transcription", "deepgram-"+model, channel.ID)
+	}
 	response, err := deepgramHTTPClient.Do(request)
 	if err != nil {
-		a.refundGeneration(c, orderID, "Deepgram 请求失败")
+		refundOrder("Deepgram 请求失败")
 		fail(c, http.StatusBadGateway, "Deepgram 请求失败")
 		return
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
 	if err != nil {
-		a.refundGeneration(c, orderID, "Deepgram 响应读取失败")
+		refundOrder("Deepgram 响应读取失败")
 		fail(c, http.StatusBadGateway, "Deepgram 响应读取失败")
 		return
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		a.refundGeneration(c, orderID, "Deepgram 转写失败")
+		refundOrder("Deepgram 转写失败")
 		fail(c, http.StatusBadGateway, deepgramErrorMessage(responseBody, response.StatusCode))
 		return
 	}
 	transcription, err := normalizeDeepgramResponse(responseBody)
 	if err != nil || len(transcription.Words) == 0 {
-		a.refundGeneration(c, orderID, "Deepgram 未返回有效字词时间戳")
+		refundOrder("Deepgram 未返回有效字词时间戳")
 		fail(c, http.StatusBadGateway, "Deepgram 未返回有效字词时间戳")
 		return
 	}
 	actualDuration := int64(math.Ceil(transcription.DurationSeconds))
 	if actualDuration < 1 {
-		a.refundGeneration(c, orderID, "Deepgram 未返回有效媒体时长")
+		refundOrder("Deepgram 未返回有效媒体时长")
 		fail(c, http.StatusBadGateway, "Deepgram 未返回有效媒体时长，额度已退还")
 		return
 	}
+	if featureOrderID == "" {
 	if err := a.reconcileGenerationDuration(c, orderID, actualDuration); err != nil {
 		if errors.Is(err, errInsufficientCredit) {
 			failCode(c, http.StatusPaymentRequired, "INSUFFICIENT_CREDIT", "实际媒体时长超出预扣且余额不足，原预扣已退还")
 			return
 		}
-		a.refundGeneration(c, orderID, "语音转写实际时长结算失败")
+		refundOrder("语音转写实际时长结算失败")
 		fail(c, http.StatusInternalServerError, "语音转写实际时长结算失败")
 		return
 	}
-	if !a.completeGeneration(c, orderID, channel.ID) {
-		a.refundGeneration(c, orderID, "语音转写订单完成失败")
+	}
+	if featureOrderID == "" && !a.completeGeneration(c, orderID, channel.ID) {
+		refundOrder("语音转写订单完成失败")
 		fail(c, http.StatusInternalServerError, "语音转写订单完成失败")
 		return
 	}

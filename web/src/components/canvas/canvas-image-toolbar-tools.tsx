@@ -3,7 +3,7 @@ import { Brush, Camera, Copy, FileText, Grid2x2, Lock, LockOpen, Maximize2, Scis
 
 import type { CanvasNodeData } from "@/types/canvas";
 
-export type ImageNodeActionToolId = "copyPrompt" | "reversePrompt" | "replace" | "resize" | "maskEdit" | "crop" | "split" | "upscale" | "superResolve" | "angle" | "view";
+export type ImageNodeActionToolId = "copyPrompt" | "reversePrompt" | "competitorRemix" | "replace" | "resize" | "maskEdit" | "crop" | "split" | "upscale" | "superResolve" | "angle" | "view";
 export type ImageQuickToolId = "info" | "delete" | "saveAsset" | "download" | "edit" | ImageNodeActionToolId;
 
 export type ImageToolHandlers = {
@@ -18,6 +18,7 @@ export type ImageToolHandlers = {
     onViewImage: (node: CanvasNodeData) => void;
     onCopyPrompt: (node: CanvasNodeData) => void;
     onReversePrompt: (node: CanvasNodeData) => void;
+    onCompetitorRemix: (node: CanvasNodeData) => void;
 };
 
 export type ImageToolDefinition = {
@@ -58,6 +59,15 @@ export const imageToolDefinitions: ImageToolDefinition[] = [
         title: "创建反推提示词的文本和配置节点",
         icon: () => <FileText className="size-4" />,
         run: (node, handlers) => handlers.onReversePrompt(node),
+    },
+    {
+        id: "competitorRemix",
+        defaultVisible: true,
+        panelLabel: "竞品复刻",
+        label: "竞品复刻",
+        title: "用当前图片作为竞品图发起复刻",
+        icon: () => <Sparkles className="size-4" />,
+        run: (node, handlers) => handlers.onCompetitorRemix(node),
     },
     {
         id: "replace",
@@ -166,8 +176,9 @@ export function readImageQuickToolsConfig(value: unknown): ImageQuickToolsConfig
     if (Array.isArray(value)) return { ids: normalizeImageQuickToolIds(value), showLabels: true };
     if (!value || typeof value !== "object") return { ids: defaultImageQuickToolIds, showLabels: true };
     const data = value as Partial<ImageQuickToolsConfig>;
+    const storedIds = Array.isArray(data.ids) ? normalizeImageQuickToolIds(data.ids) : defaultImageQuickToolIds;
     return {
-        ids: Array.isArray(data.ids) ? normalizeImageQuickToolIds(data.ids) : defaultImageQuickToolIds,
+        ids: [...new Set([...storedIds, ...imageToolDefinitions.filter((tool) => tool.defaultVisible).map((tool) => tool.id)])],
         showLabels: data.showLabels !== false,
     };
 }

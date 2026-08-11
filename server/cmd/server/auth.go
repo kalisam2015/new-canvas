@@ -24,6 +24,7 @@ func (a *app) register(c *gin.Context) {
 		DisplayName string `json:"displayName"`
 		Email       string `json:"email"`
 		Password    string `json:"password"`
+		EmailCode   string `json:"emailCode"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		fail(c, http.StatusBadRequest, "请求格式不正确")
@@ -71,6 +72,9 @@ func (a *app) register(c *gin.Context) {
 	}
 	if _, err := tx.Exec(c, "INSERT INTO credit_accounts (user_id) VALUES ($1)", created.ID); err != nil {
 		fail(c, http.StatusInternalServerError, "账户创建失败")
+		return
+	}
+	if a.emailVerificationRequired(c) && !a.consumeEmailVerificationCodeTx(c, tx, request.Email, emailCodePurposeRegister, request.EmailCode) {
 		return
 	}
 	if err := tx.Commit(c); err != nil {
@@ -195,7 +199,11 @@ func (a *app) me(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, "登录已失效")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"user": found})
+	preferences, err := a.loadUserPreferences(c, found.ID)
+	if err != nil {
+		preferences = map[string]any{}
+	}
+	c.JSON(http.StatusOK, gin.H{"user": found, "preferences": preferences})
 }
 
 func (a *app) logout(c *gin.Context) {

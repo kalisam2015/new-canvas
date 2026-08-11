@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent as ReactChangeEvent, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Group, Video } from "lucide-react";
+import { ArrowLeftRight, Group, Video } from "lucide-react";
 import { saveAs } from "file-saver";
 
 import { imageBillingParameters, requestEdit, requestGeneration, requestImageQuestion } from "@/services/api/image";
+import { getAdminSystemPromptTemplates, getSystemPromptContent } from "@/services/api/system-prompts";
 import { audioBillingParameters, requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { requestVideoGeneration, storeGeneratedVideo, videoBillingParameters } from "@/services/api/video";
 import { analyzeVideoStoryboard } from "@/services/api/video-analysis";
+import { completeImageFeatureOrder, getFeatureAccess, getGenerationReady, startImageFeatureOrder } from "@/services/api/billing";
 import { defaultConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { uploadImage } from "@/services/image-storage";
 import { deleteStoredMedia, getMediaBlob, uploadMediaFile } from "@/services/file-storage";
@@ -16,10 +18,11 @@ import { formatBytes, getDataUrlByteSize, readImageMeta } from "@/lib/image-util
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
+import { useUserStore } from "@/stores/use-user-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
-import { App, Button, Modal } from "antd";
-import { NODE_DEFAULT_SIZE, getNodeSpec } from "@/constant/canvas";
+import { App, Button, Input, Modal, Select } from "antd";
+import { CONFIG_NODE_COMPETITOR_SIZE, NODE_DEFAULT_SIZE, getNodeSpec } from "@/constant/canvas";
 import { ActiveConnectionPath, ConnectionPath } from "@/components/canvas/canvas-connections";
 import { CanvasConfigComposer } from "@/components/canvas/canvas-config-composer";
 import { CanvasConfigNodePanel } from "@/components/canvas/canvas-config-node-panel";
@@ -45,7 +48,6 @@ import { useAgentStore } from "@/stores/use-agent-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useAgentBridge } from "@/pages/canvas/hooks/use-agent-bridge";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
-import { useGenerationAccess } from "@/hooks/use-generation-access";
 import { buildNodeMentionReferences, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applySourceAsrTimeline, buildVideoStoryboardGraph } from "@/lib/canvas/video-storyboard";
@@ -123,8 +125,55 @@ type CanvasGenerationRequest = {
     controller: AbortController;
 };
 
+type CompetitorRemixRole = "competitor" | "product";
+
+type CompetitorRemixImagePickerProps = {
+    title: string;
+    description: string;
+    value: string | null;
+    nodes: CanvasNodeData[];
+    nodeById: Map<string, CanvasNodeData>;
+    onChange: (value: string) => void;
+    onUpload: () => void;
+};
+
+function CompetitorRemixImagePicker({ title, description, value, nodes, nodeById, onChange, onUpload }: CompetitorRemixImagePickerProps) {
+    const selected = value ? nodeById.get(value) || null : null;
+    const selectedContent = selected?.metadata?.content;
+    return (
+        <div className="rounded-xl border border-stone-200/80 bg-white/70 p-3 dark:border-stone-800 dark:bg-stone-950/40">
+            <div className="mb-3 flex items-start justify-between gap-3">
+                <div>
+                    <div className="font-medium text-stone-900 dark:text-stone-100">{title}</div>
+                    <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">{description}</div>
+                </div>
+                <Button size="small" onClick={onUpload}>
+                    上传
+                </Button>
+            </div>
+            <div className="flex items-center gap-3">
+                {selectedContent ? (
+                    <img src={selectedContent} alt={selected?.title || title} className="size-16 rounded-lg border border-stone-200 object-cover dark:border-stone-800" />
+                ) : (
+                    <div className="grid size-16 shrink-0 place-items-center rounded-lg border border-dashed border-stone-300 text-xs text-stone-400 dark:border-stone-700 dark:text-stone-500">未选</div>
+                )}
+                <Select
+                    className="min-w-0 flex-1"
+                    value={value || undefined}
+                    placeholder={`从画布选择${title}`}
+                    onChange={onChange}
+                    options={nodes.map((node, index) => ({ value: node.id, label: node.title || `图片 ${index + 1}` }))}
+                />
+            </div>
+        </div>
+    );
+}
+
 const VIDEO_NODE_MAX_WIDTH = 420;
 const VIDEO_NODE_MAX_HEIGHT = 420;
+const CANVAS_PANEL_MARGIN = 16;
+const CANVAS_PANEL_TOP_INSET = 72;
+
 // 稳定的空引用数组:避免每次渲染 `... || []` 产生新数组引用而击穿 CanvasNode 的 React.memo
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
 const CONNECTION_HANDLE_HIT_RADIUS = 40;
@@ -133,13 +182,6 @@ const NODE_STATUS_IDLE = "idle" as const;
 const NODE_STATUS_LOADING = "loading" as const;
 const NODE_STATUS_SUCCESS = "success" as const;
 const NODE_STATUS_ERROR = "error" as const;
-const IMAGE_PROMPT_REVERSE_PRESET = `请根据参考图片反推一段适合用于 AI 生图的提示词。
-
-要求：
-1. 只输出提示词正文，不要解释。
-2. 覆盖主体、构图、风格、光线、色彩、材质、镜头和氛围。
-3. 尽量写成可直接用于生图模型的完整提示词。`;
-
 function buildStoryboardAudioTimelineUpdates(nodes: CanvasNodeData[], storyboardId: string | undefined, audioTimeline: AudioTimeline | undefined, durationMs: number | undefined) {
     if (!storyboardId || !audioTimeline?.words.length) return null;
     const configs = nodes
@@ -188,6 +230,8 @@ function InfiniteCanvasPage() {
     const openAgentPanel = useAgentStore((state) => state.openPanel);
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
+    const competitorRemixInputRef = useRef<HTMLInputElement>(null);
+    const competitorRemixUploadRoleRef = useRef<CompetitorRemixRole | null>(null);
     const uploadTargetRef = useRef<{ nodeId?: string; position?: Position } | null>(null);
     const clipboardRef = useRef<CanvasClipboard | null>(null);
     const historyRef = useRef<{ past: CanvasHistoryEntry[]; future: CanvasHistoryEntry[] }>({ past: [], future: [] });
@@ -197,6 +241,7 @@ function InfiniteCanvasPage() {
     const applyingHistoryRef = useRef(false);
     const historyPausedRef = useRef(false);
     const didInitialCenterRef = useRef(false);
+    const resetViewportAnchorRef = useRef<{ viewport: ViewportTransform; width: number; height: number } | null>(null);
     const rafRef = useRef<number | null>(null);
     const nodeDraggingRef = useRef(false);
     const dragRef = useRef<{
@@ -217,9 +262,9 @@ function InfiniteCanvasPage() {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const ensureGenerationAccess = useGenerationAccess();
     const addAsset = useAssetStore((state) => state.addAsset);
     const cleanupAssetImages = useAssetStore((state) => state.cleanupImages);
+    const isAdmin = useUserStore((state) => state.user?.role === "admin");
     const hydrated = useCanvasStore((state) => state.hydrated);
     const createProject = useCanvasStore((state) => state.createProject);
     const openProject = useCanvasStore((state) => state.openProject);
@@ -277,6 +322,11 @@ function InfiniteCanvasPage() {
     const [superResolveNodeId, setSuperResolveNodeId] = useState<string | null>(null);
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
+    const [reversePromptSourceId, setReversePromptSourceId] = useState<string | null>(null);
+    const [competitorRemixSourceId, setCompetitorRemixSourceId] = useState<string | null>(null);
+    const [competitorRemixProductId, setCompetitorRemixProductId] = useState<string | null>(null);
+    const [competitorRemixClickedId, setCompetitorRemixClickedId] = useState<string | null>(null);
+    const [competitorRemixPrompt, setCompetitorRemixPrompt] = useState("");
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
     const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
@@ -488,6 +538,10 @@ function InfiniteCanvasPage() {
     }, [selectionBox]);
 
     useEffect(() => {
+        resetViewportAnchorRef.current = null;
+    }, [projectId]);
+
+    useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
 
@@ -637,6 +691,7 @@ function InfiniteCanvasPage() {
     }, [collapsingBatchIds, nodes, size.height, size.width, viewport.k, viewport.x, viewport.y]);
 
     const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+    const canvasImageNodes = useMemo(() => nodes.filter((node) => node.type === CanvasNodeType.Image && Boolean(node.metadata?.content)), [nodes]);
     // 工具条跟随「单选节点」:点击/新建/框选/键盘选中任一节点都会显示,不再仅靠精确点中触发。
     // 多选时不显示;拖拽中由下方 isNodeDragging 守卫隐藏。
     const singleSelectedNodeId = selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null;
@@ -705,6 +760,39 @@ function InfiniteCanvasPage() {
         });
         return map;
     }, [connections, nodes]);
+    const configNodeLayoutModesRef = useRef(new Map<string, "compact" | "competitor">());
+    useEffect(() => {
+        const configSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Config];
+        const currentIds = new Set<string>();
+        const targetSizes = new Map<string, { width: number; height: number }>();
+        nodes.forEach((node) => {
+            if (node.type !== CanvasNodeType.Config) return;
+            currentIds.add(node.id);
+            const layoutMode = (node.metadata?.generationMode || "image") === "image" && node.metadata?.imageGenerationMode === "competitor" ? "competitor" : "compact";
+            if (configNodeLayoutModesRef.current.get(node.id) === layoutMode) return;
+            configNodeLayoutModesRef.current.set(node.id, layoutMode);
+            targetSizes.set(node.id, layoutMode === "competitor" ? CONFIG_NODE_COMPETITOR_SIZE : configSpec);
+        });
+        configNodeLayoutModesRef.current.forEach((_, nodeId) => {
+            if (!currentIds.has(nodeId)) configNodeLayoutModesRef.current.delete(nodeId);
+        });
+        if (!targetSizes.size) return;
+        setNodes((prev) =>
+            prev.map((node) => {
+                const target = targetSizes.get(node.id);
+                if (!target || (node.width === target.width && node.height === target.height)) return node;
+                return {
+                    ...node,
+                    width: target.width,
+                    height: target.height,
+                    position: {
+                        x: node.position.x + node.width / 2 - target.width / 2,
+                        y: node.position.y + node.height / 2 - target.height / 2,
+                    },
+                };
+            }),
+        );
+    }, [nodes, setNodes]);
     const mentionReferencesByNodeId = useMemo(() => {
         const map = new Map<string, ReturnType<typeof buildNodeMentionReferences>>();
         nodes.forEach((node) => map.set(node.id, buildNodeMentionReferences(node, nodes, connections)));
@@ -954,7 +1042,20 @@ function InfiniteCanvasPage() {
     }, [getCanvasCenter]);
 
     const resetViewport = useCallback(() => {
-        setViewport({ x: size.width / 2, y: size.height / 2, k: 1 });
+        const current = viewportRef.current;
+        const firstReset = resetViewportAnchorRef.current;
+        const unchangedSinceFirstReset =
+            firstReset && firstReset.width === size.width && firstReset.height === size.height && Math.abs(current.x - firstReset.viewport.x) < 0.5 && Math.abs(current.y - firstReset.viewport.y) < 0.5 && Math.abs(current.k - firstReset.viewport.k) < 0.001;
+        const target = unchangedSinceFirstReset
+            ? { x: size.width / 2, y: size.height / 2, k: 1 }
+            : {
+                  x: size.width / 2 - ((size.width / 2 - current.x) / current.k),
+                  y: size.height / 2 - ((size.height / 2 - current.y) / current.k),
+                  k: 1,
+              };
+        resetViewportAnchorRef.current = unchangedSinceFirstReset ? null : { viewport: target, width: size.width, height: size.height };
+        viewportRef.current = target;
+        setViewport(target);
         setContextMenu(null);
     }, [size.height, size.width]);
 
@@ -1395,9 +1496,14 @@ function InfiniteCanvasPage() {
         storyboardControllerRef.current = controller;
         setStoryboardLoading(true);
         setStoryboardError("");
+        let featureOrderId = "";
         try {
-            if (!(await ensureGenerationAccess("video-analysis", storyboardModel, { operation: "analyze", inputChars: storyboardRewrite.trim().length || 1 }))) return;
-            const analysisPromise = analyzeVideoStoryboard(effectiveConfig, storyboardNode, { model: storyboardModel, rewriteInstruction: storyboardRewrite, signal: controller.signal });
+            const featureCode = storyboardAsrEnabled ? "video.storyboard.deepgram_on" : "video.storyboard.deepgram_off";
+            const access = await getFeatureAccess(featureCode);
+            await getGenerationReady("video-analysis", storyboardModel);
+            const duration = Math.max(1, Math.ceil((storyboardNode.metadata?.durationMs || 0) / 1000));
+            featureOrderId = (await startImageFeatureOrder(featureCode, access.billingMode === "per_second" ? duration : 1, nanoid())).id;
+            const analysisPromise = analyzeVideoStoryboard(effectiveConfig, storyboardNode, { model: storyboardModel, rewriteInstruction: storyboardRewrite, signal: controller.signal, featureOrderId });
             const transcriptionPromise = storyboardAsrEnabled ? (async () => {
                 let blob = storyboardNode.metadata?.storageKey ? await getMediaBlob(storyboardNode.metadata.storageKey) : null;
                 const sourceUrl = !blob && /^https?:/i.test(storyboardNode.metadata?.content || "") ? storyboardNode.metadata?.content : undefined;
@@ -1405,7 +1511,7 @@ function InfiniteCanvasPage() {
                     const response = await fetch(storyboardNode.metadata.content, { signal: controller.signal });
                     if (response.ok) blob = await response.blob();
                 }
-                return await transcribeMedia({ name: storyboardNode.title || "source.mp4", blob, sourceUrl, signal: controller.signal });
+                return await transcribeMedia({ name: storyboardNode.title || "source.mp4", blob, sourceUrl, signal: controller.signal, featureOrderId });
             })().then((value) => ({ value, error: "" })).catch((error) => ({ value: null, error: error instanceof Error ? error.message : String(error) })) : Promise.resolve(null);
             const [analyzed, transcription] = await Promise.all([analysisPromise, transcriptionPromise]);
             const result = transcription?.value?.words.length ? applySourceAsrTimeline(analyzed, transcription.value.words) : analyzed;
@@ -1422,12 +1528,13 @@ function InfiniteCanvasPage() {
             else if (storyboardAsrEnabled && !transcription?.value?.words.length) message.warning("Deepgram 未返回有效字词时间戳，已保留模型估算");
         } catch (error) {
             if (controller.signal.aborted) return;
+            if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
             setStoryboardError(error instanceof Error ? error.message : String(error));
         } finally {
             if (storyboardControllerRef.current === controller) storyboardControllerRef.current = null;
             setStoryboardLoading(false);
         }
-    }, [effectiveConfig, ensureGenerationAccess, message, storyboardAsrEnabled, storyboardModel, storyboardNode, storyboardRewrite]);
+    }, [effectiveConfig, message, storyboardAsrEnabled, storyboardModel, storyboardNode, storyboardRewrite]);
 
     const cancelVideoStoryboard = useCallback(() => {
         storyboardControllerRef.current?.abort();
@@ -1840,8 +1947,45 @@ function InfiniteCanvasPage() {
     }, []);
 
     const handleConfigNodeChange = useCallback((nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => {
-        setNodes((prev) => prev.map((node) => (node.id === nodeId ? applyNodeConfigPatch(node, patch) : node)));
+        setNodes((prev) =>
+            prev.map((node) => {
+                if (node.id !== nodeId) return node;
+                const next = applyNodeConfigPatch(node, patch);
+                if (next.type !== CanvasNodeType.Config || (!("generationMode" in patch) && !("imageGenerationMode" in patch))) return next;
+                const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Config];
+                const competitorMode = (next.metadata?.generationMode || "image") === "image" && next.metadata?.imageGenerationMode === "competitor";
+                const { width, height } = competitorMode ? CONFIG_NODE_COMPETITOR_SIZE : spec;
+                return { ...next, width, height, position: { x: next.position.x + next.width / 2 - width / 2, y: next.position.y + next.height / 2 - height / 2 } };
+            }),
+        );
     }, []);
+
+    const swapConfigImageInputs = useCallback(
+        (nodeId: string) => {
+            const imageInputIds = connectionsRef.current
+                .filter((connection) => connection.toNodeId === nodeId)
+                .filter((connection) => {
+                    const source = nodesRef.current.find((node) => node.id === connection.fromNodeId);
+                    return source?.type === CanvasNodeType.Image && Boolean(source.metadata?.content);
+                })
+                .slice(0, 2)
+                .map((connection) => connection.id);
+            if (imageInputIds.length < 2) {
+                message.warning("需要先连接 2 张图片，才能互换竞品图和商品图。");
+                return;
+            }
+            setConnections((prev) => {
+                const firstIndex = prev.findIndex((connection) => connection.id === imageInputIds[0]);
+                const secondIndex = prev.findIndex((connection) => connection.id === imageInputIds[1]);
+                if (firstIndex < 0 || secondIndex < 0) return prev;
+                const next = [...prev];
+                [next[firstIndex], next[secondIndex]] = [next[secondIndex], next[firstIndex]];
+                return next;
+            });
+            message.success("已互换竞品图和我的商品图");
+        },
+        [message],
+    );
 
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
         if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content) return;
@@ -1894,44 +2038,80 @@ function InfiniteCanvasPage() {
         [addAsset, message],
     );
 
-    const createImageReversePromptNodes = useCallback(
+    const openImageReversePrompt = useCallback(
         (node: CanvasNodeData) => {
             if (node.type !== CanvasNodeType.Image || !node.metadata?.content) {
                 message.warning("图片节点为空，无法反推提示词");
                 return;
             }
-
-            const gap = 96;
-            const textSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
-            const configSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Config];
-            const centerY = node.position.y + node.height / 2;
-            const textNode = {
-                ...createCanvasNode(CanvasNodeType.Text, { x: node.position.x + node.width + gap + textSpec.width / 2, y: centerY }, { content: IMAGE_PROMPT_REVERSE_PRESET, prompt: IMAGE_PROMPT_REVERSE_PRESET, status: NODE_STATUS_SUCCESS, fontSize: 14 }),
-                title: "反推提示词",
-            };
-            const configNode = {
-                ...createCanvasNode(
-                    CanvasNodeType.Config,
-                    { x: textNode.position.x + textNode.width + gap + configSpec.width / 2, y: centerY },
-                    {
-                        generationMode: "text",
-                        model: effectiveConfig.textModel || effectiveConfig.model || defaultConfig.textModel,
-                        count: 1,
-                        composerContent: `参考图片：@[node:${node.id}]\n任务说明：@[node:${textNode.id}]`,
-                    },
-                ),
-                title: "反推提示词配置",
-            };
-
-            setNodes((prev) => [...prev, textNode, configNode]);
-            setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: configNode.id }, { id: nanoid(), fromNodeId: textNode.id, toNodeId: configNode.id }]);
-            setSelectedNodeIds(new Set([configNode.id]));
-            setSelectedConnectionId(null);
-            setDialogNodeId(configNode.id);
+            setReversePromptSourceId(node.id);
             setContextMenu(null);
         },
-        [effectiveConfig.model, effectiveConfig.textModel, message],
+        [message],
     );
+
+    const runImageReversePrompt = useCallback(async () => {
+        const source = nodesRef.current.find((node) => node.id === reversePromptSourceId);
+        if (!source?.metadata?.content) return;
+        const generationConfig = buildGenerationConfig(effectiveConfig, source, "text");
+        if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+            openConfigDialog(true);
+            return;
+        }
+        let featureOrderId = "";
+        let resultId = "";
+        let controller: AbortController | null = null;
+        try {
+            const template = await getSystemPromptContent("text.reverse_prompt");
+            if (!template) {
+                message.warning("反推提示词内置模板未启用或内容为空，请联系管理员配置。");
+                return;
+            }
+            await getGenerationReady("text", generationConfig.model);
+            await getFeatureAccess("text.reverse_prompt");
+            featureOrderId = (await startImageFeatureOrder("text.reverse_prompt", 1, nanoid())).id;
+            const textSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Text];
+            resultId = nanoid();
+            const resultNode = createCanvasNode(CanvasNodeType.Text, { x: source.position.x + source.width + 96 + textSpec.width / 2, y: source.position.y + source.height / 2 }, { prompt: "反推提示词", status: NODE_STATUS_LOADING, fontSize: 14, model: generationConfig.model, featureCode: "text.reverse_prompt" });
+            resultNode.id = resultId;
+            resultNode.title = "反推提示词";
+            setNodes((prev) => [...prev, resultNode]);
+            setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: source.id, toNodeId: resultId }]);
+            setSelectedNodeIds(new Set([resultId]));
+            setReversePromptSourceId(null);
+            setRunningNodeId(resultId);
+            const requestController = startGenerationRequest(resultId, source.id, resultId);
+            controller = requestController;
+            let streamed = "";
+            const answer = await requestImageQuestion(
+                generationConfig,
+                [
+                    { role: "system", content: template },
+                    { role: "user", content: [{ type: "text", text: "请根据这张参考图片完成反推。" }, { type: "image_url", image_url: { url: source.metadata.content } }] },
+                ],
+                (text) => {
+                    streamed = text;
+                    setNodes((prev) => prev.map((node) => (node.id === resultId ? { ...node, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
+                },
+                { signal: requestController.signal, featureOrderId },
+            );
+            if (!requestController.signal.aborted) {
+                setNodes((prev) => prev.map((node) => (node.id === resultId ? { ...node, metadata: { ...node.metadata, content: answer || streamed, status: NODE_STATUS_SUCCESS } } : node)));
+                await completeImageFeatureOrder(featureOrderId, 1).catch(() => undefined);
+            }
+            finishGenerationRequest(resultId, requestController);
+        } catch (error) {
+            const errorDetails = error instanceof Error ? error.message : "反推提示词生成失败";
+            message.error(errorDetails);
+            if (resultId) {
+                setNodes((prev) => prev.map((node) => (node.id === resultId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
+                if (controller) finishGenerationRequest(resultId, controller);
+            }
+            if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
+        } finally {
+            setRunningNodeId(null);
+        }
+    }, [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, reversePromptSourceId, startGenerationRequest]);
 
     const cropImageNode = useCallback(async (node: CanvasNodeData, crop: CanvasImageCropRect) => {
         if (!node.metadata?.content) return;
@@ -2004,7 +2184,15 @@ function InfiniteCanvasPage() {
                 openConfigDialog(true);
                 return;
             }
-            if (!(await ensureGenerationAccess("image", generationConfig.model, { operation: "edit", count: 1, ...imageBillingParameters(generationConfig) }))) return;
+            let featureOrderId = "";
+            try {
+                await getGenerationReady("image", generationConfig.model);
+                await getFeatureAccess("image.normal");
+                featureOrderId = (await startImageFeatureOrder("image.normal", 1, nanoid())).id;
+            } catch (error) {
+                message.error(error instanceof Error ? error.message : "普通生图价格或执行渠道未配置");
+                return;
+            }
             const userPrompt = payload.prompt.trim();
             const prompt = `只修改蒙版透明区域，其他区域保持不变。${userPrompt}`;
             const childId = nanoid();
@@ -2030,21 +2218,23 @@ function InfiniteCanvasPage() {
             setDialogNodeId(childId);
             const controller = startGenerationRequest(childId, node.id, childId);
             try {
-                const image = await requestEdit(generationConfig, prompt, [source], { id: `${node.id}-mask`, name: "mask.png", type: "image/png", dataUrl: payload.maskDataUrl }, { signal: controller.signal }).then((items) => items[0]);
+                const image = await requestEdit(generationConfig, prompt, [source], { id: `${node.id}-mask`, name: "mask.png", type: "image/png", dataUrl: payload.maskDataUrl }, { signal: controller.signal, featureOrderId }).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl);
                 const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
+                await completeImageFeatureOrder(featureOrderId, 1).catch(() => undefined);
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : "局部修改失败";
                 message.error(errorDetails);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
+                await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
             } finally {
                 finishGenerationRequest(childId, controller);
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
     );
 
     const upscaleImageNode = useCallback(async (node: CanvasNodeData, params: CanvasImageUpscaleParams) => {
@@ -2080,7 +2270,15 @@ function InfiniteCanvasPage() {
                 openConfigDialog(true);
                 return;
             }
-            if (!(await ensureGenerationAccess("image", generationConfig.model, { operation: "edit", count: 1, ...imageBillingParameters(generationConfig) }))) return;
+            let featureOrderId = "";
+            try {
+                await getGenerationReady("image", generationConfig.model);
+                await getFeatureAccess("image.normal");
+                featureOrderId = (await startImageFeatureOrder("image.normal", 1, nanoid())).id;
+            } catch (error) {
+                message.error(error instanceof Error ? error.message : "普通生图价格或执行渠道未配置");
+                return;
+            }
             const childId = nanoid();
             const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
             const title = buildAngleLabel(params);
@@ -2112,21 +2310,23 @@ function InfiniteCanvasPage() {
                     prompt,
                     [{ id: node.id, name: `${node.title || node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey }],
                     undefined,
-                    { signal: controller.signal },
+                    { signal: controller.signal, featureOrderId },
                 ).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl);
                 const size = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
+                await completeImageFeatureOrder(featureOrderId, 1).catch(() => undefined);
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : "生成失败";
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
+                await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
             } finally {
                 finishGenerationRequest(childId, controller);
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, finishGenerationRequest, message, openConfigDialog, startGenerationRequest],
     );
 
     const handleFontSizeChange = useCallback((nodeId: string, fontSize: number) => {
@@ -2316,9 +2516,22 @@ function InfiniteCanvasPage() {
         setContextMenu(null);
     }, []);
 
+    const warnAdminIfCanvasCompetitorPromptMissing = useCallback(async () => {
+        if (!isAdmin) return;
+        try {
+            const item = (await getAdminSystemPromptTemplates()).items.find((value) => value.key === "image.competitor_remix");
+            if (!item?.enabled || !item.content.trim()) {
+                message.warning("竞品复刻内置提示词未启用或内容为空，请到管理系统 > 内置提示词管理配置。");
+            }
+        } catch {
+            // 管理端提示词检查失败不影响普通画布生成。
+        }
+    }, [isAdmin, message]);
+
     const handleGenerateNode = useCallback(
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+            const configuredImageGenerationMode = sourceNode?.metadata?.imageGenerationMode || "normal";
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
             const hasImageReferences =
                 mode === "image" &&
@@ -2332,18 +2545,33 @@ function InfiniteCanvasPage() {
                       : mode === "audio"
                         ? audioBillingParameters(generationConfig, prompt)
                         : { inputChars: prompt.length };
-            if (!(await ensureGenerationAccess(mode, generationConfig.model, accessMeta))) return;
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
+                return;
+            }
+            let featureOrderId = "";
+            try {
+                if (mode === "image" || mode === "video" || mode === "audio" || mode === "text") {
+					await getGenerationReady(mode, generationConfig.model);
+					const featureCode = mode === "text" ? (sourceNode?.metadata?.featureCode === "text.reverse_prompt" ? "text.reverse_prompt" : "text.generate") : mode === "audio" ? "audio.generate" : mode === "video" ? "video.generate" : configuredImageGenerationMode === "competitor" ? "image.competitor" : "image.normal";
+                    const access = await getFeatureAccess(featureCode);
+					const count = mode === "video" && access.billingMode === "per_second" ? Math.max(1, Math.round(videoBillingParameters(generationConfig).duration)) : mode === "image" ? getGenerationCount(generationConfig.count) : 1;
+                    featureOrderId = (await startImageFeatureOrder(featureCode, count, nanoid())).id;
+                }
+                } catch (error) {
+                message.error(error instanceof Error ? error.message : "功能价格或执行渠道未配置");
                 return;
             }
 
             // 插件节点声明了 useBuiltinPanel.writeBackToSelf:复用内置面板生成,但结果写回节点自身。
             // 目前支持 image 模式(全景等展示型节点),前缀由 useBuiltinPanel.promptPrefix 指定。
-            const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
-            if (sourceNode && builtinPanel?.writeBackToSelf && builtinPanel.mode === "image") {
-                const scene = prompt.trim();
-                if (!scene) return;
+                const builtinPanel = sourceNode ? getNodeDefinition(sourceNode.type)?.useBuiltinPanel : undefined;
+                if (sourceNode && builtinPanel?.writeBackToSelf && builtinPanel.mode === "image") {
+                    const scene = prompt.trim();
+                    if (!scene) {
+                        if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
+                        return;
+                    }
                 setRunningNodeId(nodeId);
                 const controller = startGenerationRequest(nodeId, nodeId, nodeId);
                 setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, prompt: scene, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
@@ -2360,19 +2588,21 @@ function InfiniteCanvasPage() {
                             : [],
                     );
                     const image = refs.length
-                        ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, { signal: controller.signal }).then((items) => items[0])
-                        : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, { signal: controller.signal }).then((items) => items[0]);
+                        ? await requestEdit({ ...generationConfig, count: "1" }, fullPrompt, refs, undefined, { signal: controller.signal, featureOrderId }).then((items) => items[0])
+                        : await requestGeneration({ ...generationConfig, count: "1" }, fullPrompt, { signal: controller.signal, featureOrderId }).then((items) => items[0]);
                     const uploaded = await uploadImage(image.dataUrl);
                     setNodes((prev) =>
                         prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
                     );
                     setDialogNodeId(null);
+                    if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 1).catch(() => undefined);
                 } catch (error) {
                     if (!isGenerationCanceled(error)) {
                         const errorDetails = error instanceof Error ? error.message : "生成失败";
                         message.error(errorDetails);
                         setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
                     }
+                    if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
                 } finally {
                     finishGenerationRequest(nodeId, controller);
                 }
@@ -2410,6 +2640,7 @@ function InfiniteCanvasPage() {
                 if (mode === "image") {
                     const count = getGenerationCount(generationConfig.count);
                     const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
+                    const imageGenerationMode = isConfigNode ? configuredImageGenerationMode : "normal";
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
                     const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
                     const sourceReference =
@@ -2417,8 +2648,17 @@ function InfiniteCanvasPage() {
                             ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
                             : [];
                     const referenceImages = sourceReference.length ? sourceReference : generationContext.referenceImages;
+                    if (imageGenerationMode === "competitor" && referenceImages.length < 2) {
+                        message.warning("竞品复刻需要至少 2 张参考图：第 1 张竞品图，第 2 张我的商品图。");
+                        if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
+                        finishGenerationRequest(nodeId, runController);
+                        setRunningNodeId(null);
+                        return;
+                    }
+                    if (imageGenerationMode === "competitor") await warnAdminIfCanvasCompetitorPromptMissing();
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
-                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
+                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages, imageGenerationMode);
+                    const imageRequestOptions = imageGenerationMode === "competitor" ? { signal: runController.signal, builtinPromptKey: "image.competitor_remix", featureOrderId } : { signal: runController.signal, featureOrderId };
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const parentPosition = sourceNode?.position || { x: 0, y: 0 };
@@ -2506,14 +2746,15 @@ function InfiniteCanvasPage() {
                     targetIds.forEach((targetId) => startGenerationRequest(targetId, nodeId, nodeId, controller));
                     if (count > 1) startGenerationRequest(rootId, nodeId, nodeId, controller);
                     let hasSuccess = false;
+                    let successCount = 0;
                     let hasFailure = false;
                     let firstError = "";
                     await Promise.all(
                         targetIds.map(async (targetId) => {
                             try {
                                 const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, { signal: controller.signal }).then((items) => items[0]);
+                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, undefined, imageRequestOptions).then((items) => items[0])
+                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, imageRequestOptions).then((items) => items[0]);
                                 const uploaded = await uploadImage(image.dataUrl);
                                 const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                                 setNodes((prev) => {
@@ -2527,7 +2768,7 @@ function InfiniteCanvasPage() {
                                                 position: { x: center.x - imageSize.width / 2, y: center.y - imageSize.height / 2 },
                                                 width: imageSize.width,
                                                 height: imageSize.height,
-                                                metadata: { ...node.metadata, ...imageMetadata(uploaded), primaryImageId: targetId },
+                                                metadata: { ...node.metadata, ...imageMetadata(uploaded), ...generationMetadata, primaryImageId: targetId },
                                             };
                                         if (node.id === targetId)
                                             return {
@@ -2535,12 +2776,13 @@ function InfiniteCanvasPage() {
                                                 position: { x: center.x - imageSize.width / 2, y: center.y - imageSize.height / 2 },
                                                 width: imageSize.width,
                                                 height: imageSize.height,
-                                                metadata: { ...node.metadata, ...imageMetadata(uploaded) },
+                                                metadata: { ...node.metadata, ...imageMetadata(uploaded), ...generationMetadata },
                                             };
                                         return node;
                                     });
                                 });
                                 hasSuccess = true;
+                                successCount += 1;
                                 if (isConfigNode) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
                                 return true;
                             } catch (error) {
@@ -2574,6 +2816,7 @@ function InfiniteCanvasPage() {
                                     : node,
                         ),
                     );
+                    if (featureOrderId) await completeImageFeatureOrder(featureOrderId, successCount).catch(() => undefined);
                     return;
                 }
 
@@ -2622,9 +2865,10 @@ function InfiniteCanvasPage() {
                     );
                     if (!isEmptyVideoNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
                     const controller = startGenerationRequest(videoId, nodeId, nodeId, runController);
+                    let videoSettled = false;
                     try {
                         const video = await storeGeneratedVideo(
-                            await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, { signal: controller.signal }),
+                            await requestVideoGeneration(generationConfig, effectivePrompt, generationContext.referenceImages, generationContext.referenceVideos, generationContext.referenceAudios, { signal: controller.signal, featureOrderId }),
                         );
                         const videoSize = fitNodeSize(video.width || spec.width, video.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
                         setNodes((prev) =>
@@ -2663,7 +2907,12 @@ function InfiniteCanvasPage() {
                                     : node,
                             ),
                         );
+                        if (featureOrderId) {
+                            await completeImageFeatureOrder(featureOrderId, Math.max(1, Math.round(videoBillingParameters(generationConfig).duration))).catch(() => undefined);
+                            videoSettled = true;
+                        }
                     } finally {
+                        if (featureOrderId && !videoSettled) await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
                         finishGenerationRequest(videoId, controller);
                     }
                     return;
@@ -2692,7 +2941,7 @@ function InfiniteCanvasPage() {
                     if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
                     const controller = startGenerationRequest(audioId, nodeId, nodeId, runController);
                     try {
-                        const generatedAudio = await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal });
+                        const generatedAudio = await requestAudioGeneration(generationConfig, effectivePrompt, { signal: controller.signal, featureOrderId });
                         const audio = await storeGeneratedAudio(generatedAudio.blob, generationConfig.audioFormat);
                         const storyboardId = sourceNode?.metadata?.storyboardId;
                         const alignment = buildStoryboardAudioTimelineUpdates(nodesRef.current, storyboardId, generatedAudio.timeline, audio.durationMs);
@@ -2747,7 +2996,7 @@ function InfiniteCanvasPage() {
                                 if (isConfigNode) return;
                                 setNodes((prev) => prev.map((node) => (node.id === targetNodeId ? { ...node, type: CanvasNodeType.Text, metadata: { ...node.metadata, content: text, status: NODE_STATUS_LOADING } } : node)));
                             },
-                            { signal: controller.signal },
+							{ signal: controller.signal, featureOrderId },
                         )
                             .then((answer) => ({ nodeId: targetNodeId, content: answer || localStreamed }))
                             .finally(() => finishGenerationRequest(targetNodeId, controller));
@@ -2783,7 +3032,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, warnAdminIfCanvasCompetitorPromptMissing],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -2825,13 +3074,14 @@ function InfiniteCanvasPage() {
                 return;
             }
 
+            const generationType = savedImageMetadata?.generationType;
+            const retryImageGenerationMode = savedImageMetadata?.imageGenerationMode || "normal";
             const context = hasSavedImageMetadata ? null : await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, sourceNode.metadata?.prompt || node.metadata?.prompt || ""));
             const prompt = (savedImageMetadata?.prompt || context?.prompt || "").trim();
-            if (!prompt) {
+            if (!prompt && retryImageGenerationMode !== "competitor") {
                 message.warning("找不到提示词，无法重试");
                 return;
             }
-            const generationType = savedImageMetadata?.generationType;
             const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
             const accessMeta =
                 node.type === CanvasNodeType.Image
@@ -2842,7 +3092,6 @@ function InfiniteCanvasPage() {
                         ? audioBillingParameters(generationConfig, prompt)
                         : { inputChars: prompt.length };
             const capability = node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : node.type === CanvasNodeType.Text ? "text" : "image";
-            if (!(await ensureGenerationAccess(capability, generationConfig.model, accessMeta))) return;
             const retryReferenceImages =
                 hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(batchRoot || sourceNode)) : [];
             if (useReferenceImages && !retryReferenceImages) {
@@ -2851,6 +3100,24 @@ function InfiniteCanvasPage() {
                 return;
             }
             const retryImages = retryReferenceImages || [];
+            if (retryImageGenerationMode === "competitor" && retryImages.length < 2) {
+                message.warning("竞品复刻需要至少 2 张参考图：第 1 张竞品图，第 2 张我的商品图。");
+                return;
+            }
+            if (retryImageGenerationMode === "competitor") await warnAdminIfCanvasCompetitorPromptMissing();
+            let featureOrderId = "";
+            try {
+                if (capability === "image" || capability === "video" || capability === "audio" || capability === "text") {
+                    await getGenerationReady(capability, generationConfig.model);
+                    const featureCode = capability === "text" ? "text.generate" : capability === "audio" ? "audio.generate" : capability === "video" ? "video.generate" : retryImageGenerationMode === "competitor" ? "image.competitor" : "image.normal";
+                    const access = await getFeatureAccess(featureCode);
+                    const count = capability === "video" && access.billingMode === "per_second" ? Math.max(1, Math.round(videoBillingParameters(generationConfig).duration)) : 1;
+                    featureOrderId = (await startImageFeatureOrder(featureCode, count, nanoid())).id;
+                }
+            } catch (error) {
+                message.error(error instanceof Error ? error.message : "功能价格或执行渠道未配置");
+                return;
+            }
 
             setRunningNodeId(node.id);
             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
@@ -2867,13 +3134,13 @@ function InfiniteCanvasPage() {
                             streamed = text;
                             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: text, status: NODE_STATUS_LOADING } } : item)));
                         },
-                        { signal: controller.signal },
+                        { signal: controller.signal, featureOrderId },
                     );
                     setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: answer || streamed, prompt, status: NODE_STATUS_SUCCESS } } : item)));
                     return;
                 }
                 if (node.type === CanvasNodeType.Video) {
-                    const video = await storeGeneratedVideo(await requestVideoGeneration(generationConfig, prompt, retryImages, context?.referenceVideos || [], context?.referenceAudios || [], { signal: controller.signal }));
+                    const video = await storeGeneratedVideo(await requestVideoGeneration(generationConfig, prompt, retryImages, context?.referenceVideos || [], context?.referenceAudios || [], { signal: controller.signal, featureOrderId }));
                     const videoSize = fitNodeSize(video.width || node.width, video.height || node.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
                     setNodes((prev) =>
                         prev.map((item) =>
@@ -2901,7 +3168,7 @@ function InfiniteCanvasPage() {
                     return;
                 }
                 if (node.type === CanvasNodeType.Audio) {
-                    const generatedAudio = await requestAudioGeneration(generationConfig, prompt, { signal: controller.signal });
+                    const generatedAudio = await requestAudioGeneration(generationConfig, prompt, { signal: controller.signal, featureOrderId });
                     const audio = await storeGeneratedAudio(generatedAudio.blob, generationConfig.audioFormat);
                     const alignment = buildStoryboardAudioTimelineUpdates(nodesRef.current, node.metadata?.storyboardId, generatedAudio.timeline, audio.durationMs);
                     setNodes((prev) => applyStoryboardAudioTimeline(prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, ...audioMetadata(audio, generatedAudio.timeline), ...narrationAlignmentMetadata(alignment), prompt, ...buildAudioGenerationMetadata(generationConfig) } } : item)), alignment));
@@ -2913,14 +3180,15 @@ function InfiniteCanvasPage() {
                 }
 
                 const image = useReferenceImages
-                    ? await requestEdit(generationConfig, prompt, retryImages, undefined, { signal: controller.signal }).then((items) => items[0])
-                    : await requestGeneration(generationConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
+                    ? await requestEdit(generationConfig, prompt, retryImages, undefined, retryImageGenerationMode === "competitor" ? { signal: controller.signal, builtinPromptKey: "image.competitor_remix", featureOrderId } : { signal: controller.signal, featureOrderId }).then((items) => items[0])
+                    : await requestGeneration(generationConfig, prompt, { signal: controller.signal, featureOrderId }).then((items) => items[0]);
                 const uploadedImage = await uploadImage(image.dataUrl);
                 const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                 const imageSize = fitNodeSize(uploadedImage.width, uploadedImage.height, imageConfig.width, imageConfig.height);
                 const generationMetadata = savedImageMetadata?.generationType
                     ? {
                           generationType: savedImageMetadata.generationType,
+                          imageGenerationMode: retryImageGenerationMode,
                           model: generationConfig.model,
                           size: generationConfig.size,
                           quality: generationConfig.quality,
@@ -2928,7 +3196,7 @@ function InfiniteCanvasPage() {
                           count: savedImageMetadata.count || 1,
                           references: savedImageMetadata.references,
                       }
-                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
+                    : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages, retryImageGenerationMode);
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === node.id
@@ -2952,7 +3220,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, ensureGenerationAccess, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest],
+        [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, warnAdminIfCanvasCompetitorPromptMissing],
     );
 
     const generateImageFromTextNode = useCallback(
@@ -2991,6 +3259,130 @@ function InfiniteCanvasPage() {
         },
         [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, message],
     );
+
+    const openCompetitorRemix = useCallback(
+        (node: CanvasNodeData) => {
+            if (node.type !== CanvasNodeType.Image || !node.metadata?.content) return;
+            const selectedOtherImage = Array.from(selectedNodeIdsRef.current)
+                .map((id) => nodesRef.current.find((item) => item.id === id))
+                .find((item): item is CanvasNodeData => Boolean(item && item.id !== node.id && item.type === CanvasNodeType.Image && item.metadata?.content));
+            const firstOtherImage = nodesRef.current.find((item) => item.id !== node.id && item.type === CanvasNodeType.Image && item.metadata?.content);
+            setCompetitorRemixClickedId(node.id);
+            setCompetitorRemixSourceId(selectedOtherImage?.id || firstOtherImage?.id || null);
+            setCompetitorRemixProductId(node.id);
+            setCompetitorRemixPrompt("");
+            keepNodeToolbar(node.id);
+        },
+        [keepNodeToolbar],
+    );
+
+    const closeCompetitorRemix = useCallback(() => {
+        setCompetitorRemixSourceId(null);
+        setCompetitorRemixProductId(null);
+        setCompetitorRemixClickedId(null);
+        setCompetitorRemixPrompt("");
+    }, []);
+
+    const swapCompetitorRemixImages = useCallback(() => {
+        setCompetitorRemixSourceId(competitorRemixProductId);
+        setCompetitorRemixProductId(competitorRemixSourceId);
+    }, [competitorRemixProductId, competitorRemixSourceId]);
+
+    const openCompetitorRemixUpload = useCallback((role: CompetitorRemixRole) => {
+        competitorRemixUploadRoleRef.current = role;
+        competitorRemixInputRef.current?.click();
+    }, []);
+
+    const handleCompetitorRemixUpload = useCallback(
+        async (files?: FileList | null) => {
+            const role = competitorRemixUploadRoleRef.current;
+            competitorRemixUploadRoleRef.current = null;
+            const file = Array.from(files || []).find((item) => item.type.startsWith("image/"));
+            if (!role || !file) return;
+            const image = await uploadImage(file);
+            const baseNode = (competitorRemixClickedId ? nodesRef.current.find((node) => node.id === competitorRemixClickedId) : null) || nodesRef.current.find((node) => node.id === competitorRemixSourceId || node.id === competitorRemixProductId);
+            const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+            const size = fitNodeSize(image.width, image.height, spec.width, spec.height);
+            const center = baseNode ? { x: baseNode.position.x + baseNode.width + 120 + size.width / 2, y: baseNode.position.y + baseNode.height / 2 } : getCanvasCenter();
+            const node = createCanvasNode(CanvasNodeType.Image, center, { ...imageMetadata(image), status: NODE_STATUS_SUCCESS });
+            node.title = file.name;
+            node.width = size.width;
+            node.height = size.height;
+            setNodes((prev) => [...prev, node]);
+            if (role === "competitor") setCompetitorRemixSourceId(node.id);
+            else setCompetitorRemixProductId(node.id);
+            message.success(role === "competitor" ? "竞品图已上传" : "商品图已上传");
+        },
+        [competitorRemixClickedId, competitorRemixProductId, competitorRemixSourceId, getCanvasCenter, message],
+    );
+
+    const runCompetitorRemix = useCallback(async () => {
+        const userPrompt = competitorRemixPrompt.trim();
+        const competitorNode = competitorRemixSourceId ? nodesRef.current.find((node) => node.id === competitorRemixSourceId) : null;
+        const productNode = competitorRemixProductId ? nodesRef.current.find((node) => node.id === competitorRemixProductId) : null;
+        if (!competitorNode?.metadata?.content || !productNode?.metadata?.content) {
+            message.warning("请先选择竞品图和我的商品图");
+            return;
+        }
+        if (competitorNode.id === productNode.id) {
+            message.warning("竞品图和我的商品图不能是同一张");
+            return;
+        }
+        const model = effectiveConfig.imageModel || effectiveConfig.model;
+        const generationConfig = { ...effectiveConfig, model, count: "1" };
+        if (!isAiConfigReady(generationConfig, model)) {
+            openConfigDialog(true);
+            return;
+        }
+        let featureOrderId = "";
+        try {
+            await getGenerationReady("image", model);
+            await getFeatureAccess("image.competitor");
+            featureOrderId = (await startImageFeatureOrder("image.competitor", 1, nanoid())).id;
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "竞品复刻价格或执行渠道未配置");
+            return;
+        }
+        await warnAdminIfCanvasCompetitorPromptMissing();
+        const references: ReferenceImage[] = [
+            { id: competitorNode.id, name: `${competitorNode.title || competitorNode.id}.png`, type: competitorNode.metadata.mimeType || "image/png", dataUrl: competitorNode.metadata.content, storageKey: competitorNode.metadata.storageKey },
+            { id: productNode.id, name: `${productNode.title || productNode.id}.png`, type: productNode.metadata.mimeType || "image/png", dataUrl: productNode.metadata.content, storageKey: productNode.metadata.storageKey },
+        ];
+        const resultId = nanoid();
+        const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+        const resultNode = createCanvasNode(CanvasNodeType.Image, { x: competitorNode.position.x + competitorNode.width + 120 + imageConfig.width / 2, y: competitorNode.position.y + competitorNode.height / 2 }, { prompt: userPrompt, status: NODE_STATUS_LOADING, imageGenerationMode: "competitor" });
+        resultNode.id = resultId;
+        setNodes((prev) => [...prev, resultNode]);
+        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: competitorNode.id, toNodeId: resultId }, { id: nanoid(), fromNodeId: productNode.id, toNodeId: resultId }]);
+        setSelectedNodeIds(new Set([resultId]));
+        closeCompetitorRemix();
+        setRunningNodeId(resultId);
+        const controller = startGenerationRequest(resultId, competitorNode.id, resultId);
+        try {
+            const image = await requestEdit(generationConfig, userPrompt, references, undefined, { signal: controller.signal, builtinPromptKey: "image.competitor_remix", featureOrderId }).then((items) => items[0]);
+            const uploaded = await uploadImage(image.dataUrl);
+            const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
+            const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, references, "competitor");
+            setNodes((prev) =>
+                prev.map((node) =>
+                    node.id === resultId
+                        ? { ...node, width: imageSize.width, height: imageSize.height, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: userPrompt, ...generationMetadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } }
+                        : node,
+                ),
+            );
+            await completeImageFeatureOrder(featureOrderId, 1).catch(() => undefined);
+            message.success("竞品复刻已生成");
+        } catch (error) {
+            if (isGenerationCanceled(error)) return;
+            const errorDetails = error instanceof Error ? error.message : "竞品复刻生成失败";
+            message.error(errorDetails);
+            setNodes((prev) => prev.map((node) => (node.id === resultId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
+            await completeImageFeatureOrder(featureOrderId, 0).catch(() => undefined);
+        } finally {
+            finishGenerationRequest(resultId, controller);
+            setRunningNodeId(null);
+        }
+    }, [closeCompetitorRemix, competitorRemixProductId, competitorRemixPrompt, competitorRemixSourceId, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, warnAdminIfCanvasCompetitorPromptMissing]);
 
     const insertAssistantImage = useCallback(
         async (image: CanvasAssistantImage) => {
@@ -3117,7 +3509,9 @@ function InfiniteCanvasPage() {
                 node={contentNode}
                 isRunning={runningNodeId === contentNode.id}
                 inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
+                imageInputs={(configInputsById.get(contentNode.id) || []).filter((input) => input.type === "image")}
                 onConfigChange={handleConfigNodeChange}
+                onSwapImageInputs={swapConfigImageInputs}
                 onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
                 onStop={confirmStopGeneration}
                 onGenerate={(nodeId) => {
@@ -3126,9 +3520,25 @@ function InfiniteCanvasPage() {
                 }}
             />
         ),
-        [configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, runningNodeId],
+        [configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, runningNodeId, swapConfigImageInputs],
     );
 
+    const dialogPanelNode = dialogNodeId ? nodeById.get(dialogNodeId) || null : null;
+    const showDialogPanel = Boolean(dialogPanelNode && size.width > 0 && size.height > 0 && !selectionBox && !getNodeDefinition(dialogPanelNode.type)?.hidePanel);
+    const dialogPanelWidth = Math.min(600, Math.max(280, size.width - 32));
+    const dialogPanelMaxHeight = Math.max(160, size.height - CANVAS_PANEL_TOP_INSET - CANVAS_PANEL_MARGIN * 2);
+    const dialogPanelPosition = dialogPanelNode
+        ? {
+              left: Math.round(viewport.x + (dialogPanelNode.position.x + dialogPanelNode.width / 2) * viewport.k - dialogPanelWidth / 2),
+              top: Math.round(viewport.y + (dialogPanelNode.position.y + dialogPanelNode.height) * viewport.k + CANVAS_PANEL_MARGIN),
+          }
+        : { left: 0, top: 0 };
+    const connectionCreateMenuPosition = pendingConnectionCreate
+        ? {
+              x: Math.round(viewport.x + pendingConnectionCreate.position.x * viewport.k),
+              y: Math.round(viewport.y + pendingConnectionCreate.position.y * viewport.k),
+          }
+        : null;
     if (!projectLoaded) return <CanvasRefreshShell />;
 
     return (
@@ -3222,7 +3632,7 @@ function InfiniteCanvasPage() {
                             isConnectionTarget={connectionTargetNodeId === node.id}
                             isConnecting={Boolean(connectingParams)}
                             editRequestNonce={editingNodeId === node.id ? editRequestNonce : 0}
-                            showPanel={dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
+                            showPanel={false}
                             batchCount={batchChildCountById.get(node.id) || 0}
                             groupChildCount={groupChildCountById.get(node.id) || 0}
                             isGroupDropTarget={dropTargetGroupId === node.id}
@@ -3235,7 +3645,6 @@ function InfiniteCanvasPage() {
                             mentionReferences={mentionReferencesByNodeId.get(node.id) || EMPTY_REFERENCES}
                             pluginHost={pluginHost}
                             registryVersion={nodeRegistryVersion}
-                            renderPanel={renderNodePanel}
                             renderNodeContent={renderNodeContentPanel}
                             onMouseDown={handleNodeMouseDown}
                             onSelectCapture={handleNodeSelectCapture}
@@ -3267,7 +3676,6 @@ function InfiniteCanvasPage() {
                             }}
                         />
                     ) : null}
-                    {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
                     {nodeCreatePosition ? (
                         <NodeCreateMenu
                             position={nodeCreatePosition}
@@ -3279,6 +3687,21 @@ function InfiniteCanvasPage() {
                         />
                     ) : null}
                 </InfiniteCanvas>
+
+                {pendingConnectionCreate && connectionCreateMenuPosition ? (
+                    <ConnectionCreateMenu position={connectionCreateMenuPosition} onCreate={(type) => createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} />
+                ) : null}
+
+                {showDialogPanel && dialogPanelNode ? (
+                    <div
+                        key={dialogPanelNode.id}
+                        data-canvas-no-zoom
+                        className="thin-scrollbar absolute z-[70] overflow-y-auto"
+                        style={{ left: dialogPanelPosition.left, top: dialogPanelPosition.top, width: dialogPanelWidth, maxHeight: dialogPanelMaxHeight }}
+                    >
+                        {renderNodePanel(dialogPanelNode)}
+                    </div>
+                ) : null}
 
                 <CanvasNodeHoverToolbar
                     node={isNodeDragging || nodeImageSettingsOpen ? null : toolbarNode}
@@ -3302,11 +3725,90 @@ function InfiniteCanvasPage() {
                     onSuperResolve={(node) => setSuperResolveNodeId(node.id)}
                     onAngle={(node) => setAngleNodeId(node.id)}
                     onViewImage={(node) => setPreviewNodeId(node.id)}
-                    onReversePrompt={createImageReversePromptNodes}
+                    onReversePrompt={openImageReversePrompt}
+                    onCompetitorRemix={openCompetitorRemix}
                     onRetry={(node) => void handleRetryNode(node)}
                     onReverseStoryboard={openVideoStoryboard}
                     onToggleFreeResize={(node) => toggleNodeFreeResize(node.id)}
                     onDelete={(node) => deleteNodes(new Set([node.id]))}
+                />
+
+                <Modal
+                    title="竞品复刻"
+                    open={Boolean(competitorRemixClickedId)}
+                    onCancel={closeCompetitorRemix}
+                    onOk={() => void runCompetitorRemix()}
+                    okText="开始生成"
+                    cancelText="取消"
+                    okButtonProps={{ disabled: !competitorRemixSourceId || !competitorRemixProductId || competitorRemixSourceId === competitorRemixProductId || runningNodeId !== null }}
+                    destroyOnClose
+                    width={680}
+                >
+                    <div className="space-y-4 text-sm">
+                        <div className="grid grid-cols-[minmax(0,1fr)_36px_minmax(0,1fr)] items-center gap-2">
+                            <CompetitorRemixImagePicker
+                                title="竞品图"
+                                description="参考构图、排版和氛围"
+                                value={competitorRemixSourceId}
+                                nodes={canvasImageNodes}
+                                nodeById={nodeById}
+                                onChange={setCompetitorRemixSourceId}
+                                onUpload={() => openCompetitorRemixUpload("competitor")}
+                            />
+                            <button
+                                type="button"
+                                className="grid size-9 place-items-center rounded-full border border-stone-200 text-stone-500 transition hover:bg-black/5 hover:text-stone-900 disabled:cursor-not-allowed disabled:opacity-30 dark:border-stone-700 dark:text-stone-400 dark:hover:bg-white/10 dark:hover:text-white"
+                                disabled={!competitorRemixSourceId || !competitorRemixProductId}
+                                title="互换竞品图和我的商品图"
+                                onClick={swapCompetitorRemixImages}
+                            >
+                                <ArrowLeftRight className="size-4" />
+                            </button>
+                            <CompetitorRemixImagePicker
+                                title="我的商品图"
+                                description="最终商品主体来自这张图"
+                                value={competitorRemixProductId}
+                                nodes={canvasImageNodes}
+                                nodeById={nodeById}
+                                onChange={setCompetitorRemixProductId}
+                                onUpload={() => openCompetitorRemixUpload("product")}
+                            />
+                        </div>
+                        {competitorRemixSourceId && competitorRemixProductId && competitorRemixSourceId === competitorRemixProductId ? <div className="text-xs text-red-500">竞品图和我的商品图不能是同一张。</div> : null}
+                        <div>
+                            <div className="mb-1.5 font-medium">补充提示词（可选）</div>
+                            <Input.TextArea value={competitorRemixPrompt} onChange={(event) => setCompetitorRemixPrompt(event.target.value)} rows={3} placeholder="例如：改为暖色背景，突出商品材质，保留简洁促销氛围" />
+                            <div className="mt-1.5 text-xs text-stone-500 dark:text-stone-400">会在管理员配置的默认复刻规则基础上追加本次要求。</div>
+                        </div>
+                    </div>
+                </Modal>
+
+                <Modal
+                    title="反推提示词"
+                    open={Boolean(reversePromptSourceId)}
+                    onCancel={() => setReversePromptSourceId(null)}
+                    onOk={() => void runImageReversePrompt()}
+                    okText="开始生成"
+                    cancelText="取消"
+                    confirmLoading={runningNodeId === reversePromptSourceId}
+                    okButtonProps={{ disabled: !reversePromptSourceId || runningNodeId !== null }}
+                    destroyOnClose
+                    width={440}
+                >
+                    <div className="space-y-3 text-sm">
+                        <p className="m-0 text-stone-600 dark:text-stone-300">系统将根据这张图片生成可直接用于生图的完整提示词。</p>
+                        <p className="m-0 text-xs text-stone-500 dark:text-stone-400">生成规则由管理员在“内置提示词管理”中配置。</p>
+                    </div>
+                </Modal>
+                <input
+                    ref={competitorRemixInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(event) => {
+                        void handleCompetitorRemixUpload(event.target.files);
+                        event.target.value = "";
+                    }}
                 />
 
                 <CanvasToolbar

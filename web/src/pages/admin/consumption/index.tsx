@@ -6,6 +6,17 @@ import { getAdminCreditLedger, getAdminGenerationEvents, type AdminCreditLedgerI
 import { GenerationTimeline, generationTraceItems } from "@/lib/generation-trace";
 
 const capabilityNames = { image: "生图", video: "视频", "video-analysis": "视频理解", audio: "音频", transcription: "语音转写", text: "文本" };
+const featureNames: Record<string, string> = {
+    "image.normal": "普通生图",
+    "image.competitor": "竞品复刻",
+    "image.detail": "详情图生成",
+    "text.reverse_prompt": "关键词反推",
+    "text.generate": "文本生成",
+    "audio.generate": "音频生成",
+    "video.generate": "视频生成",
+    "video.storyboard.deepgram_off": "反推视频分镜（未启用口播校准）",
+    "video.storyboard.deepgram_on": "反推视频分镜（启用口播校准）",
+};
 const typeNames = { recharge: "充值到账", admin_adjust: "管理员调额", generation_reserve: "生成预扣", generation_refund: "生成退款" };
 const typeColors = { recharge: "success", admin_adjust: "processing", generation_reserve: "error", generation_refund: "success" } as const;
 const statusNames: Record<GenerationOrderStatus, string> = { reserved: "预扣中", processing: "请求中", submitted: "执行中", completed: "已完成", failed: "失败", refunded: "已退款", cancelled: "已取消", expired: "已过期" };
@@ -24,6 +35,8 @@ function defaultFilters() {
 }
 
 function relatedSummary(item: AdminCreditLedgerItem) {
+    const feature = item.pricingSnapshot.featureCode;
+    if (typeof feature === "string" && featureNames[feature]) return featureNames[feature];
     if (item.model) return [item.capability ? capabilityNames[item.capability] : "", item.model].filter(Boolean).join(" / ");
     return item.remark || "-";
 }

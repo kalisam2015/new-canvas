@@ -43,6 +43,7 @@ export async function runPromptSource(source: PromptSource, options?: RunOptions
 }
 
 function parseJsonSource(data: unknown, source: PromptSource) {
+    if (!Array.isArray(data) && Array.isArray(asRecord(data).prompts)) data = asRecord(data).prompts;
     if (!Array.isArray(data)) throw new Error(`「${source.name}」格式错误：根节点必须是数组`);
     return normalizeItems(data, source);
 }
@@ -58,7 +59,7 @@ function normalizeItems(values: unknown[], source: PromptSource) {
         const id = stringValue(record.id).trim() || `${source.id}-${leftPad(index + 1)}`;
         if (seen.has(id)) return;
         seen.add(id);
-        const referenceImageUrls = stringArray(record.referenceImageUrls).map((url) => absoluteUrl(source.url, url));
+        const referenceImageUrls = [...stringArray(record.referenceImageUrls), ...mediaUrls(record.media)].map((url) => absoluteUrl(source.url, url));
         const coverUrl = absoluteUrl(source.url, stringValue(record.coverUrl)) || referenceImageUrls[0] || "";
         items.push({
             id,
@@ -92,6 +93,11 @@ function stringValue(value: unknown) {
 
 function stringArray(value: unknown) {
     return Array.isArray(value) ? value.map(stringValue).map((item) => item.trim()).filter(Boolean) : [];
+}
+
+function mediaUrls(value: unknown) {
+    if (!Array.isArray(value)) return [];
+    return value.map((item) => stringValue(asRecord(item).thumbnail) || stringValue(asRecord(item).url)).map((url) => url.trim()).filter(Boolean);
 }
 
 function optionalString(value: unknown) {

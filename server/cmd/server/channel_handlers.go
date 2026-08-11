@@ -65,6 +65,9 @@ func (a *app) platformModels(c *gin.Context) {
 				values = append(values, capability)
 			}
 		}
+		if modelCapabilities[model]["transcription"] {
+			values = []string{"transcription"}
+		}
 		models = append(models, gin.H{"name": model, "protocol": modelProtocols[model], "capabilities": values})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "models": models, "services": a.deepgramServices(c)})
@@ -186,7 +189,7 @@ func (a *app) listAdminChannels(c *gin.Context) {
 	if _, ok := a.requireAdmin(c); !ok {
 		return
 	}
-	rows, err := a.db.Query(c, "SELECT id, name, channel_type, protocol, base_url, models, capabilities, model_capabilities, settings, priority, weight, enabled, created_at, updated_at FROM platform_channels ORDER BY priority DESC, created_at DESC")
+	rows, err := a.db.Query(c, "SELECT id, name, channel_type, protocol, base_url, api_key_encrypted, models, capabilities, model_capabilities, settings, priority, weight, enabled, created_at, updated_at FROM platform_channels ORDER BY priority DESC, created_at DESC")
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "渠道读取失败")
 		return
@@ -195,20 +198,25 @@ func (a *app) listAdminChannels(c *gin.Context) {
 	items := make([]gin.H, 0)
 	for rows.Next() {
 		var id, name, channelType, protocol, baseURL string
+		var encryptedKey string
 		var models, capabilities []string
 		var raw []byte
 		var settings []byte
 		var priority, weight int
 		var enabled bool
 		var createdAt, updatedAt time.Time
-		if rows.Scan(&id, &name, &channelType, &protocol, &baseURL, &models, &capabilities, &raw, &settings, &priority, &weight, &enabled, &createdAt, &updatedAt) != nil {
+		if rows.Scan(&id, &name, &channelType, &protocol, &baseURL, &encryptedKey, &models, &capabilities, &raw, &settings, &priority, &weight, &enabled, &createdAt, &updatedAt) != nil {
 			continue
+		}
+		keyStatus := "可用"
+		if _, decryptErr := a.decryptChannelKey(encryptedKey); decryptErr != nil {
+			keyStatus = "不可用"
 		}
 		modelCapabilities := map[string][]string{}
 		_ = json.Unmarshal(raw, &modelCapabilities)
 		channelSettings := map[string]any{}
 		_ = json.Unmarshal(settings, &channelSettings)
-		items = append(items, gin.H{"id": id, "name": name, "channelType": channelType, "protocol": protocol, "baseUrl": baseURL, "models": models, "capabilities": capabilities, "modelCapabilities": modelCapabilities, "settings": channelSettings, "priority": priority, "weight": weight, "enabled": enabled, "createdAt": createdAt, "updatedAt": updatedAt})
+		items = append(items, gin.H{"id": id, "name": name, "channelType": channelType, "protocol": protocol, "baseUrl": baseURL, "models": models, "capabilities": capabilities, "modelCapabilities": modelCapabilities, "settings": channelSettings, "priority": priority, "weight": weight, "enabled": enabled, "keyStatus": keyStatus, "createdAt": createdAt, "updatedAt": updatedAt})
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }

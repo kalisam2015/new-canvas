@@ -21,18 +21,18 @@ type SeedanceTask = {
     video_url?: string;
 };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; featureOrderId?: string };
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
-export type VideoGenerationTask = { id: string; provider: "openai" | "relay" | "seedance"; model: string; orderId?: string };
+export type VideoGenerationTask = { id: string; provider: "openai" | "relay" | "seedance"; model: string; orderId?: string; featureOrderId?: string };
 export type VideoGenerationTaskState = { status: "pending" } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string };
 
-export function videoBillingParameters(config: Pick<AiConfig, "videoSeconds" | "vquality" | "size" | "videoGenerateAudio" | "model" | "videoModel" | "baseUrl">) {
+export function videoBillingParameters(config: Pick<AiConfig, "videoSeconds" | "vquality" | "size" | "videoGenerateAudio" | "model" | "videoModel" | "apiFormat">) {
     const seedance = isSeedanceVideoConfig(config);
     const duration = seedance ? normalizeSeedanceDuration(config.videoSeconds) : Number(normalizeVideoSeconds(config.videoSeconds));
     return {
         duration: duration < 0 ? 15 : duration,
-        resolution: seedance ? normalizeSeedanceResolution(config.vquality, modelOptionName(config.model || config.videoModel)) : normalizeVideoResolution(config.vquality),
+        resolution: seedance ? normalizeSeedanceResolution(config.vquality) : normalizeVideoResolution(config.vquality),
         ...(seedance ? { ratio: normalizeSeedanceRatio(config.size), generateAudio: boolConfig(config.videoGenerateAudio, true) } : {}),
     };
 }
@@ -41,12 +41,13 @@ function aiApiUrl(config: AiConfig, path: string) {
     return `/api/generations/video/proxy?path=${encodeURIComponent(path)}`;
 }
 
-function aiHeaders(config: AiConfig, contentType?: string, orderId?: string) {
+function aiHeaders(config: AiConfig, contentType?: string, orderId?: string, featureOrderId?: string) {
     return {
         "X-Platform-Model": modelOptionName(config.model),
         "X-Platform-Protocol": config.apiFormat,
         "X-Idempotency-Key": nanoid(),
         ...(orderId ? { "X-Generation-Order-ID": orderId } : {}),
+        ...(featureOrderId ? { "X-Image-Feature-Order-ID": featureOrderId } : {}),
         ...(contentType ? { "Content-Type": contentType } : {}),
     };
 }
@@ -113,12 +114,12 @@ async function createRelaySeedanceTask(config: AiConfig, model: string, prompt: 
         const response = await axios.post<ApiVideoResponse>(
             aiApiUrl(config, "/videos"),
             { model: modelOptionName(model), prompt, duration: Number(normalizeSeedanceDuration(config.videoSeconds)), width, height, fps: 30, seed: Math.floor(Math.random() * 2147483647), n: 1, response_format: "url", user: "new-canvas" },
-            { headers: aiHeaders(config, "application/json"), signal: options?.signal },
+            { headers: aiHeaders(config, "application/json", undefined, options?.featureOrderId), signal: options?.signal },
         );
         const created = unwrapVideoResponse(response.data);
         const id = created.task_id || created.id;
         if (!id) throw new Error("视频接口没有返回任务 ID");
-        return { id, provider: "relay", model, orderId: response.headers["x-generation-order-id"] };
+        return { id, provider: "relay", model, orderId: response.headers["x-generation-order-id"], featureOrderId: options?.featureOrderId };
     } catch (error) {
         throw new Error(readAxiosError(error, "Seedance 中转任务创建失败"));
     }
@@ -160,10 +161,10 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     const files = await Promise.all(references.slice(0, 7).map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     files.forEach((file) => body.append("input_reference[]", file));
     try {
-        const response = await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), body, { headers: aiHeaders(config), signal: options?.signal });
+        const response = await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), body, { headers: aiHeaders(config, undefined, undefined, options?.featureOrderId), signal: options?.signal });
         const created = unwrapVideoResponse(response.data);
         if (!created.id) throw new Error("视频接口没有返回任务 ID");
-        return { id: created.id, provider: "openai", model, orderId: response.headers["x-generation-order-id"] };
+        return { id: created.id, provider: "openai", model, orderId: response.headers["x-generation-order-id"], featureOrderId: options?.featureOrderId };
     } catch (error) {
         throw new Error(readAxiosError(error, "视频任务创建失败"));
     }
@@ -205,10 +206,10 @@ async function createSeedanceTask(config: AiConfig, model: string, prompt: strin
     };
 
     try {
-        const response = await axios.post<ApiEnvelope<SeedanceTask>>(seedanceApiUrl(config), payload, { headers: aiHeaders(config, "application/json"), signal: options?.signal });
+        const response = await axios.post<ApiEnvelope<SeedanceTask>>(seedanceApiUrl(config), payload, { headers: aiHeaders(config, "application/json", undefined, options?.featureOrderId), signal: options?.signal });
         const created = unwrapSeedanceTask(response.data);
         if (!created.id) throw new Error("Seedance 接口没有返回任务 ID");
-        return { id: created.id, provider: "seedance", model, orderId: response.headers["x-generation-order-id"] };
+        return { id: created.id, provider: "seedance", model, orderId: response.headers["x-generation-order-id"], featureOrderId: options?.featureOrderId };
     } catch (error) {
         throw new Error(readAxiosError(error, "Seedance 任务创建失败"));
     }

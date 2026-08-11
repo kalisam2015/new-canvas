@@ -15,36 +15,77 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/argon2"
 )
 
+type authClaims struct {
+	UserID string `json:"uid"`
+	Role   string `json:"role"`
+	jwt.RegisteredClaims
+}
+
 func (a *app) createSession(c *gin.Context, found user) {
 	_, _ = a.db.Exec(c, "DELETE FROM user_sessions WHERE user_id = $1 AND (expires_at <= NOW() OR revoked_at IS NOT NULL)", found.ID)
-	token, err := randomToken()
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "登录失败，请重试")
-		return
-	}
 	sessionID, err := randomUUID()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "登录失败，请重试")
 		return
 	}
 	expiresAt := time.Now().Add(a.config.sessionTTL)
+	token, err := a.signJWT(found, sessionID, expiresAt)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "登录失败，请重试")
+		return
+	}
 	_, err = a.db.Exec(c, `INSERT INTO user_sessions (id, user_id, token_hash, expires_at, user_agent, ip) VALUES ($1, $2, $3, $4, $5, $6)`, sessionID, found.ID, tokenHash(token), expiresAt, c.Request.UserAgent(), c.ClientIP())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "登录失败，请重试")
 		return
 	}
+	preferences, err := a.loadUserPreferences(c, found.ID)
+	if err != nil {
+		preferences = map[string]any{}
+	}
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(a.config.cookieName, token, int(a.config.sessionTTL.Seconds()), "/", "", a.config.cookieSecure, true)
-	c.JSON(http.StatusOK, gin.H{"user": found})
+	c.JSON(http.StatusOK, gin.H{"user": found, "preferences": preferences})
+}
+
+func (a *app) signJWT(found user, sessionID string, expiresAt time.Time) (string, error) {
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		UserID: found.ID,
+		Role:   found.Role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        sessionID,
+			Subject:   found.ID,
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
+	}).SignedString(a.config.jwtSecret)
+}
+
+func (a *app) parseJWT(token string) (*authClaims, bool) {
+	parsed, err := jwt.ParseWithClaims(token, &authClaims{}, func(token *jwt.Token) (any, error) {
+		if token.Method != jwt.SigningMethodHS256 {
+			return nil, errors.New("unexpected jwt signing method")
+		}
+		return a.config.jwtSecret, nil
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+	if err != nil {
+		return nil, false
+	}
+	claims, ok := parsed.Claims.(*authClaims)
+	return claims, ok && parsed.Valid && claims.UserID != "" && claims.ID != ""
 }
 
 func (a *app) currentUser(c *gin.Context) (user, bool) {
 	token, err := c.Cookie(a.config.cookieName)
 	if err != nil {
+		return user{}, false
+	}
+	if _, ok := a.parseJWT(token); !ok {
 		return user{}, false
 	}
 	var found user

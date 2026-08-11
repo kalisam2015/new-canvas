@@ -5,7 +5,7 @@ export type ChannelType = "openai" | "gemini" | "seedance" | "ark" | "deepgram";
 export type ChannelCapability = "text" | "video-analysis" | "image" | "audio" | "transcription" | "video";
 export type ChannelTypeDefinition = { value: ChannelType; label: string; protocol: ChannelProtocol; defaultBaseUrl: string; capabilities: ChannelCapability[]; hint: string; supportsModelTest: boolean; recommendedModels: string[]; modelOptions: string[] };
 export type ChannelSettings = { language?: string };
-export type PlatformChannel = { id: string; name: string; channelType: ChannelType; protocol: ChannelProtocol; baseUrl: string; models: string[]; modelCapabilities: Record<string, ChannelCapability[]>; settings: ChannelSettings; priority: number; weight: number; enabled: boolean };
+export type PlatformChannel = { id: string; name: string; channelType: ChannelType; protocol: ChannelProtocol; baseUrl: string; models: string[]; modelCapabilities: Record<string, ChannelCapability[]>; settings: ChannelSettings; priority: number; weight: number; enabled: boolean; keyStatus?: "可用" | "不可用" };
 export async function getAdminChannels() {
     return (await apiRequest<{ items: PlatformChannel[] }>("/api/admin/channels")).items;
 }

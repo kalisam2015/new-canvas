@@ -1,6 +1,5 @@
 import { useMemo } from "react";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 import { usePlatformModelStore } from "@/stores/use-platform-model-store";
 
@@ -65,7 +64,6 @@ export type WebdavSyncConfig = {
 };
 export type ConfigTabKey = "preferences" | "prompt-sources" | "webdav";
 
-export const CONFIG_STORE_KEY = "infinite-canvas:ai_config_store";
 const CHANNEL_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -134,6 +132,8 @@ type ConfigStore = {
     shouldPromptContinue: boolean;
     updateConfig: <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
     updateWebdavConfig: <K extends keyof WebdavSyncConfig>(key: K, value: WebdavSyncConfig[K]) => void;
+    applyPreferences: (config?: Partial<AiConfig>, webdav?: Partial<WebdavSyncConfig>) => void;
+    resetPreferences: () => void;
     isAiConfigReady: (config: AiConfig, model: string) => boolean;
     openConfigDialog: (shouldPromptContinue?: boolean, tab?: ConfigTabKey) => void;
     setConfigDialogOpen: (isOpen: boolean) => void;
@@ -161,6 +161,12 @@ function findChannelModel(config: AiConfig, value: string): { channel: ModelChan
     return channel && model ? { channel, model } : null;
 }
 
+function channelModelMatchesCapability(model: ChannelModel, capability?: ModelCapability) {
+    if (!capability) return true;
+    if (capability === "video-analysis") return model.capability === "video-analysis" || Boolean(model.videoAnalysisScript);
+    return model.capability === capability;
+}
+
 export function modelCapabilityOf(config: AiConfig, value: string): ModelCapability | undefined {
     return findChannelModel(config, value)?.model.capability;
 }
@@ -169,8 +175,7 @@ export function modelMatchesCapability(config: AiConfig, value: string, capabili
     if (!capability) return true;
     const model = findChannelModel(config, value)?.model;
     if (!model) return false;
-    if (capability === "video-analysis") return model.capability === "video-analysis" || Boolean(model.videoAnalysisScript);
-    return model.capability === capability;
+    return channelModelMatchesCapability(model, capability);
 }
 
 export function resolveModelForCapability(config: AiConfig, currentModel: string | undefined, capability: ModelCapability) {
@@ -216,74 +221,69 @@ function isAiConfigReady(config: AiConfig, model: string) {
     return Boolean(model.trim() && channel.baseUrl.trim() && channel.apiKey.trim());
 }
 
-export const useConfigStore = create<ConfigStore>()(
-    persist(
-        (set, get) => ({
-            config: defaultConfig,
-            webdav: defaultWebdavSyncConfig,
-            isConfigOpen: false,
-            configTab: "preferences",
-            shouldPromptContinue: false,
-            updateConfig: (key, value) =>
-                set((state) => ({
-                    config: {
-                        ...state.config,
-                        [key]: value,
-                    },
-                })),
-            updateWebdavConfig: (key, value) =>
-                set((state) => ({
-                    webdav: {
-                        ...state.webdav,
-                        [key]: value,
-                    },
-                })),
-            isAiConfigReady: (config, model) => isAiConfigReady(config, model),
-            openConfigDialog: (shouldPromptContinue = false, configTab = "preferences") => set({ isConfigOpen: true, shouldPromptContinue, configTab }),
-            setConfigDialogOpen: (isConfigOpen) => set({ isConfigOpen }),
-            clearPromptContinue: () => set({ shouldPromptContinue: false }),
-        }),
-        {
-            name: CONFIG_STORE_KEY,
-            partialize: (state) => ({ config: configWithoutSecrets(state.config), webdav: state.webdav }),
-            merge: (persisted, current) => {
-                const persistedState = (persisted || {}) as Partial<ConfigStore>;
-                const persistedConfig = (persistedState.config || {}) as Partial<AiConfig>;
-                const persistedWebdav = (persistedState.webdav || {}) as Partial<WebdavSyncConfig>;
-                const config = configWithoutSecrets({ ...defaultConfig, ...persistedConfig } as AiConfig);
-                if (!Array.isArray(persistedConfig.channels)) config.channels = [];
-                const channels = normalizeChannels(config);
-                const models = modelOptionsFromChannels(channels);
-                return {
-                    ...current,
-                    webdav: { ...defaultWebdavSyncConfig, ...persistedWebdav },
-                    config: {
-                        ...config,
-                        channelMode: "local",
-                        apiFormat: normalizeApiFormat(config.apiFormat),
-                        channels,
-                        models,
-                        imageModel: normalizeModelOptionValue(config.imageModel || config.model, channels),
-                        videoModel: normalizeModelOptionValue(config.videoModel, channels),
-                        videoAnalysisModel: normalizeModelOptionValue(config.videoAnalysisModel, channels),
-                        textModel: normalizeModelOptionValue(config.textModel || config.model, channels),
-                        audioModel: normalizeModelOptionValue(config.audioModel || defaultConfig.audioModel, channels),
-                        audioVoice: config.audioVoice || defaultConfig.audioVoice,
-                        audioFormat: config.audioFormat || defaultConfig.audioFormat,
-                        audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
-                        audioInstructions: config.audioInstructions || "",
-                        reasoningEffort: config.reasoningEffort || "auto",
-                        videoSeconds: config.videoSeconds || "6",
-                        vquality: config.vquality || "720",
-                        videoGenerateAudio: config.videoGenerateAudio || "true",
-                        videoWatermark: config.videoWatermark || "false",
-                        canvasImageCount: config.canvasImageCount || "3",
-                    },
-                };
-            },
+export function normalizeConfigPreferences(config?: Partial<AiConfig>, webdav?: Partial<WebdavSyncConfig>): { config: AiConfig; webdav: WebdavSyncConfig } {
+    const baseConfig = configWithoutSecrets({ ...defaultConfig, ...(config || {}) } as AiConfig);
+    if (!Array.isArray((config || {}).channels)) baseConfig.channels = [];
+    const channels = normalizeChannels(baseConfig);
+    return {
+        config: {
+            ...baseConfig,
+            channelMode: "local" as const,
+            apiFormat: normalizeApiFormat(baseConfig.apiFormat),
+            channels,
+            models: modelOptionsFromChannels(channels),
+            imageModel: normalizePreferenceModelValue(baseConfig.imageModel || baseConfig.model, channels, "image"),
+            videoModel: normalizePreferenceModelValue(baseConfig.videoModel, channels, "video"),
+            videoAnalysisModel: normalizePreferenceModelValue(baseConfig.videoAnalysisModel, channels, "video-analysis"),
+            textModel: normalizePreferenceModelValue(baseConfig.textModel || baseConfig.model, channels, "text"),
+            audioModel: normalizePreferenceModelValue(baseConfig.audioModel || defaultConfig.audioModel, channels, "audio") || normalizePreferenceModelValue(defaultConfig.audioModel, channels, "audio"),
+            audioVoice: baseConfig.audioVoice || defaultConfig.audioVoice,
+            audioFormat: baseConfig.audioFormat || defaultConfig.audioFormat,
+            audioSpeed: baseConfig.audioSpeed || defaultConfig.audioSpeed,
+            audioInstructions: baseConfig.audioInstructions || "",
+            reasoningEffort: baseConfig.reasoningEffort || "auto",
+            videoSeconds: baseConfig.videoSeconds || "6",
+            vquality: baseConfig.vquality || "720",
+            videoGenerateAudio: baseConfig.videoGenerateAudio || "true",
+            videoWatermark: baseConfig.videoWatermark || "false",
+            canvasImageCount: baseConfig.canvasImageCount || "3",
         },
-    ),
-);
+        webdav: { ...defaultWebdavSyncConfig, ...(webdav || {}) },
+    };
+}
+
+function normalizePreferenceModelValue(value: string | undefined, channels: ModelChannel[], capability?: ModelCapability) {
+    const model = (value || "").trim();
+    if (!model) return "";
+    return normalizeModelOptionValue(model, channels, capability) || modelOptionName(model);
+}
+
+export const useConfigStore = create<ConfigStore>()((set) => ({
+    ...normalizeConfigPreferences(),
+    isConfigOpen: false,
+    configTab: "preferences",
+    shouldPromptContinue: false,
+    updateConfig: (key, value) =>
+        set((state) => ({
+            config: {
+                ...state.config,
+                [key]: value,
+            },
+        })),
+    updateWebdavConfig: (key, value) =>
+        set((state) => ({
+            webdav: {
+                ...state.webdav,
+                [key]: value,
+            },
+        })),
+    applyPreferences: (config, webdav) => set(normalizeConfigPreferences(config, webdav)),
+    resetPreferences: () => set(normalizeConfigPreferences()),
+    isAiConfigReady: (config, model) => isAiConfigReady(config, model),
+    openConfigDialog: (shouldPromptContinue = false, configTab = "preferences") => set({ isConfigOpen: true, shouldPromptContinue, configTab }),
+    setConfigDialogOpen: (isConfigOpen) => set({ isConfigOpen }),
+    clearPromptContinue: () => set({ shouldPromptContinue: false }),
+}));
 
 export function useEffectiveConfig() {
     const config = useConfigStore((state) => state.config);
@@ -348,16 +348,20 @@ export function modelOptionsFromChannels(channels: ModelChannel[]) {
     return uniqueModelOptions(channels.flatMap((channel) => channel.models.map((model) => encodeChannelModel(channel.id, model.name))));
 }
 
-export function normalizeModelOptionValue(value: string | undefined, channels: ModelChannel[]) {
+export function normalizeModelOptionValue(value: string | undefined, channels: ModelChannel[], capability?: ModelCapability) {
     const model = (value || "").trim();
     if (!model) return "";
     const decoded = decodeChannelModel(model);
     if (decoded) {
         const channel = channels.find((item) => item.id === decoded.channelId);
-        return channel && channel.models.some((item) => item.name === decoded.model) ? model : "";
+        const entry = channel?.models.find((item) => item.name === decoded.model);
+        return channel && entry ? model : "";
     }
-    const channel = channels.find((item) => item.models.some((entry) => entry.name === model)) || channels[0];
-    return channel && channel.models.some((item) => item.name === model) ? encodeChannelModel(channel.id, model) : model;
+    const channel = channels.find((item) => item.models.some((entry) => entry.name === model && (capability ? channelModelMatchesCapability(entry, capability) : true)));
+    if (channel) return encodeChannelModel(channel.id, model);
+    const anyChannel = channels.find((item) => item.models.some((entry) => entry.name === model));
+    if (anyChannel) return encodeChannelModel(anyChannel.id, model);
+    return "";
 }
 
 export function resolveModelChannel(config: AiConfig, value: string) {

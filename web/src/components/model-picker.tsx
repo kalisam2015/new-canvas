@@ -31,9 +31,9 @@ export function ModelPicker({ value, onChange, capability, className, fullWidth 
     }, [loadPlatformModels]);
 
     useEffect(() => {
-        if (!current || currentOption || !options.length) return;
+        if (current || options.length !== 1) return;
         onChange(options[0].name);
-    }, [current, currentOption, onChange, options]);
+    }, [current, onChange, options]);
 
     useEffect(() => {
         const closeOtherPicker = (event: Event) => {

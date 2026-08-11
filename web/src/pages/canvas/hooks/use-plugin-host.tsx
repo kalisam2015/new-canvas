@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 
-import { imageBillingParameters, requestEdit, requestGeneration, requestImageQuestion, type AiTextMessage } from "@/services/api/image";
+import { requestEdit, requestGeneration, requestImageQuestion, type AiTextMessage } from "@/services/api/image";
 import { requestVideoGeneration, storeGeneratedVideo, videoBillingParameters } from "@/services/api/video";
-import type { GenerationAccessMeta } from "@/services/api/billing";
+import { getFeatureAccess, getGenerationReady, startImageFeatureOrder } from "@/services/api/billing";
+import { nanoid } from "nanoid";
 import { type AiConfig } from "@/stores/use-config-store";
 import { usePlatformModelStore } from "@/stores/use-platform-model-store";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
@@ -21,7 +22,6 @@ type PluginHostParams = {
     effectiveConfig: AiConfig;
     isAiConfigReady: (config: AiConfig, model: string) => boolean;
     openConfigDialog: (open: boolean) => void;
-    ensureGenerationAccess: (capability: "image" | "video" | "audio" | "text", model: string, meta?: GenerationAccessMeta) => Promise<boolean>;
     theme: CanvasTheme;
     nodesRef: MutableRefObject<CanvasNodeData[]>;
     connectionsRef: MutableRefObject<CanvasConnection[]>;
@@ -36,7 +36,7 @@ type PluginHostParams = {
  * 并在挂载时加载已安装的远程插件。返回给画布用于渲染插件面板与工具条。
  */
 export function usePluginHost(params: PluginHostParams) {
-    const { effectiveConfig, isAiConfigReady, openConfigDialog, ensureGenerationAccess, theme, nodesRef, connectionsRef, viewportRef, setNodes, setDialogNodeId, applyAgentOps } = params;
+    const { effectiveConfig, isAiConfigReady, openConfigDialog, theme, nodesRef, connectionsRef, viewportRef, setNodes, setDialogNodeId, applyAgentOps } = params;
     const platformModels = usePlatformModelStore((state) => state.items);
     const loadPlatformModels = usePlatformModelStore((state) => state.load);
 
@@ -60,8 +60,10 @@ export function usePluginHost(params: PluginHostParams) {
                 const config = { ...buildGenerationConfig(effectiveConfig, undefined, "image"), count: String(options?.count || 1), ...(options?.model ? { model: options.model } : {}), ...(options?.size ? { size: options.size } : {}) };
                 ensureReady(config);
                 const references = toReferences(options?.references);
-                if (!(await ensureGenerationAccess("image", config.model, { operation: references.length ? "edit" : "generate", count: Number(config.count) || 1, ...imageBillingParameters(config) }))) throw new Error("需要登录或账户额度不足");
-                const items = references.length ? await requestEdit(config, prompt, references, undefined, { signal: options?.signal }) : await requestGeneration(config, prompt, { signal: options?.signal });
+                await getGenerationReady("image", config.model);
+                await getFeatureAccess("image.normal");
+                const featureOrderId = (await startImageFeatureOrder("image.normal", Number(config.count) || 1, nanoid())).id;
+                const items = references.length ? await requestEdit(config, prompt, references, undefined, { signal: options?.signal, featureOrderId }) : await requestGeneration(config, prompt, { signal: options?.signal, featureOrderId });
                 return { images: items.map((item) => item.dataUrl) };
             },
             generateVideo: async (prompt, options) => {
@@ -72,22 +74,27 @@ export function usePluginHost(params: PluginHostParams) {
                     ...(options?.seconds ? { videoSeconds: options.seconds } : {}),
                 };
                 ensureReady(config);
-                if (!(await ensureGenerationAccess("video", config.model, videoBillingParameters(config)))) throw new Error("需要登录或账户额度不足");
-                const file = await storeGeneratedVideo(await requestVideoGeneration(config, prompt, toReferences(options?.references), [], [], { signal: options?.signal }));
+                await getGenerationReady("video", config.model);
+                const access = await getFeatureAccess("video.generate");
+                const count = access.billingMode === "per_second" ? Math.max(1, Math.round(videoBillingParameters(config).duration)) : 1;
+                const featureOrderId = (await startImageFeatureOrder("video.generate", count, nanoid())).id;
+                const file = await storeGeneratedVideo(await requestVideoGeneration(config, prompt, toReferences(options?.references), [], [], { signal: options?.signal, featureOrderId }));
                 return { url: file.url, mimeType: file.mimeType, width: file.width, height: file.height, durationMs: file.durationMs };
             },
             generateText: async (prompt, options) => {
                 const config = { ...buildGenerationConfig(effectiveConfig, undefined, "text"), ...(options?.model ? { model: options.model } : {}) };
                 ensureReady(config);
-                if (!(await ensureGenerationAccess("text", config.model, { inputChars: prompt.length + (options?.system?.length || 0) }))) throw new Error("需要登录或账户额度不足");
+                await getGenerationReady("text", config.model);
+                await getFeatureAccess("text.generate");
+                const featureOrderId = (await startImageFeatureOrder("text.generate", 1, nanoid())).id;
                 const messages: AiTextMessage[] = [...(options?.system ? [{ role: "system" as const, content: options.system }] : []), { role: "user" as const, content: prompt }];
-                const text = await requestImageQuestion(config, messages, (delta) => options?.onDelta?.(delta), { signal: options?.signal });
+                const text = await requestImageQuestion(config, messages, (delta) => options?.onDelta?.(delta), { signal: options?.signal, featureOrderId });
                 return { text };
             },
             listModels: (capability) => platformModels.filter((item) => !capability || item.capabilities.includes(capability as "image" | "video" | "audio" | "text")).map((item) => ({ value: item.name, label: item.name })),
             defaultModel: (capability) => buildGenerationConfig(effectiveConfig, undefined, capability).model,
         };
-    }, [effectiveConfig, ensureGenerationAccess, isAiConfigReady, openConfigDialog, platformModels]);
+    }, [effectiveConfig, isAiConfigReady, openConfigDialog, platformModels]);
 
     const pluginHost = useMemo<CanvasPluginHost>(
         () => ({

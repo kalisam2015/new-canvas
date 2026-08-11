@@ -9,6 +9,13 @@ type ChannelForm = { name: string; channelType: ChannelType; baseUrl: string; ap
 const capabilityNames = { text: "文本", "video-analysis": "视频理解", image: "图片", audio: "音频", transcription: "语音转写", video: "视频" };
 const protocolNames = { openai: "OpenAI", gemini: "Gemini", seedance: "Seedance", ark: "火山方舟", deepgram: "Deepgram" };
 const typeIcons = { openai: Bot, gemini: Sparkles, seedance: Bot, ark: Bot, deepgram: AudioLines };
+const fallbackTypeCapabilities: Record<ChannelType, ChannelCapability[]> = {
+    openai: ["text", "video-analysis", "image", "audio", "video"],
+    gemini: ["text", "image"],
+    seedance: ["video"],
+    ark: ["image", "video"],
+    deepgram: ["transcription"],
+};
 
 export function PlatformChannelManager({ embedded = false }: { embedded?: boolean }) {
     const { message, modal } = App.useApp();
@@ -34,6 +41,16 @@ export function PlatformChannelManager({ embedded = false }: { embedded?: boolea
 
     useEffect(() => { void load(); }, []);
     const typeByValue = useMemo(() => new Map(types.map((item) => [item.value, item])), [types]);
+    const capabilitiesByType = useMemo(
+        () =>
+            new Map(
+                types.map((item) => [
+                    item.value,
+                    item.capabilities?.length ? item.capabilities : fallbackTypeCapabilities[item.value] || [],
+                ]),
+            ),
+        [types],
+    );
 
     const remove = (channel: PlatformChannel) =>
         modal.confirm({
@@ -82,6 +99,7 @@ export function PlatformChannelManager({ embedded = false }: { embedded?: boolea
                                         <span className="font-medium">{channel.name}</span>
                                         <Tag icon={<Icon className="size-3" />}>{definition?.label || channel.channelType}</Tag>
                                         <Tag>{protocolNames[channel.protocol]}</Tag>
+                                        {channel.keyStatus === "不可用" ? <Tag color="error">密钥不可用，请重新填写</Tag> : null}
                                         {capabilities.map((capability) => <Tag key={capability}>{capabilityNames[capability]}</Tag>)}
                                     </div>
                                     <div className="mt-2 truncate text-xs text-stone-500 dark:text-stone-400" title={channel.baseUrl}>{channel.models.length} 个模型 · {channel.baseUrl}</div>
@@ -130,6 +148,7 @@ export function PlatformChannelManager({ embedded = false }: { embedded?: boolea
                 key={editing === "new" ? "new" : editing?.id || "closed"}
                 editing={editing}
                 types={types}
+                capabilitiesByType={capabilitiesByType}
                 onClose={() => setEditing(null)}
                 onSaved={async () => {
                     setEditing(null);
@@ -140,7 +159,7 @@ export function PlatformChannelManager({ embedded = false }: { embedded?: boolea
     );
 }
 
-function ChannelModal({ editing, types, onClose, onSaved }: { editing: PlatformChannel | "new" | null; types: ChannelTypeDefinition[]; onClose: () => void; onSaved: () => Promise<void> }) {
+function ChannelModal({ editing, types, capabilitiesByType, onClose, onSaved }: { editing: PlatformChannel | "new" | null; types: ChannelTypeDefinition[]; capabilitiesByType: Map<ChannelType, ChannelCapability[]>; onClose: () => void; onSaved: () => Promise<void> }) {
     const { message } = App.useApp();
     const [form] = Form.useForm<ChannelForm>();
     const [submitting, setSubmitting] = useState(false);
@@ -148,6 +167,7 @@ function ChannelModal({ editing, types, onClose, onSaved }: { editing: PlatformC
     const channelType = Form.useWatch("channelType", form);
     const models = Form.useWatch("models", form) || [];
     const definition = types.find((item) => item.value === channelType);
+    const allowedCapabilities = capabilitiesByType.get(channelType as ChannelType) || [];
     const initialValues = isNew
         ? { channelType: "openai" as const, baseUrl: "https://api.openai.com/v1", models: [], modelCapabilities: {}, priority: 0, weight: 1, enabled: true }
         : editing
@@ -182,11 +202,12 @@ function ChannelModal({ editing, types, onClose, onSaved }: { editing: PlatformC
             form.setFieldsValue({ name: form.getFieldValue("name") || "Deepgram 语音转写", models: ["nova-3"], modelCapabilities: { "nova-3": ["transcription"] }, settings: { language: "zh" }, enabled: false });
             return;
         }
-        const allowed = new Set(next?.capabilities || []);
+        const allowed = new Set((next?.capabilities?.length ? next.capabilities : fallbackTypeCapabilities[value]) || []);
         const currentModelCapabilities = form.getFieldValue("modelCapabilities") || {};
         form.setFieldValue("modelCapabilities", Object.fromEntries(models.map((model) => {
-            const capabilities = (currentModelCapabilities[model] || []).filter((item) => allowed.has(item));
-            return [model, capabilities.length ? capabilities : next?.capabilities.length === 1 ? next.capabilities : []];
+            const capabilities = (currentModelCapabilities[model] || []).filter((item: ChannelCapability) => allowed.has(item));
+            const fallbackCapabilities = (next?.capabilities?.length ? next.capabilities : fallbackTypeCapabilities[value]) || [];
+            return [model, capabilities.length ? capabilities : fallbackCapabilities.length === 1 ? fallbackCapabilities : []];
         })));
     };
 
@@ -196,7 +217,7 @@ function ChannelModal({ editing, types, onClose, onSaved }: { editing: PlatformC
         const current = form.getFieldValue("modelCapabilities") || {};
         form.setFieldsValue({
             models: nextModels,
-            modelCapabilities: Object.fromEntries(nextModels.map((model) => [model, current[model]?.length ? current[model] : definition?.capabilities.length === 1 ? definition.capabilities : []])),
+            modelCapabilities: Object.fromEntries(nextModels.map((model) => [model, current[model]?.length ? current[model] : allowedCapabilities.length === 1 ? allowedCapabilities : []])),
         });
     };
     const addModels = (values: string[]) => updateModels([...(form.getFieldValue("models") || []), ...values]);
@@ -228,7 +249,7 @@ function ChannelModal({ editing, types, onClose, onSaved }: { editing: PlatformC
                             <div className="mb-1 text-sm font-medium">模型实际能力</div>
                             <div className="mb-3 text-xs text-stone-500 dark:text-stone-400">文本与视频理解分别配置；支持视频输入的多模态模型可以同时选择两项。</div>
                             <div className="space-y-2">
-                                {models.map((model) => <Form.Item key={model} name={["modelCapabilities", model]} label={model} rules={[{ required: true, message: "请至少选择一项能力" }]} className="!mb-2"><Select aria-label={`${model} 实际能力`} mode="multiple" options={(definition?.capabilities || []).map((capability) => ({ value: capability, label: capabilityNames[capability] }))} /></Form.Item>)}
+                                {models.map((model) => <Form.Item key={model} name={["modelCapabilities", model]} label={model} rules={[{ required: true, message: "请至少选择一项能力" }]} className="!mb-2"><Select aria-label={`${model} 实际能力`} mode="multiple" options={allowedCapabilities.map((capability) => ({ value: capability, label: capabilityNames[capability] }))} /></Form.Item>)}
                             </div>
                         </div>
                     ) : null}

@@ -15,7 +15,7 @@ const ANALYSIS_PROMPT = `请完整分析上传的视频，并只返回一个 JSO
 
 type AnalysisResponse = { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>; output_text?: string; output?: Array<{ content?: Array<{ text?: string }> }> };
 
-export async function analyzeVideoStoryboard(config: AiConfig, node: CanvasNodeData, options?: { model?: string; rewriteInstruction?: string; signal?: AbortSignal }) {
+export async function analyzeVideoStoryboard(config: AiConfig, node: CanvasNodeData, options?: { model?: string; rewriteInstruction?: string; signal?: AbortSignal; featureOrderId?: string }) {
     const selectedModel = options?.model || config.videoAnalysisModel;
     if (!selectedModel) throw new Error("请选择视频理解模型");
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
@@ -29,7 +29,7 @@ export async function analyzeVideoStoryboard(config: AiConfig, node: CanvasNodeD
             model: modelOptionName(requestConfig.model),
             messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "video_url", video_url: { url: await blobToDataUrl(blob) } }] }],
         },
-        { headers: { "Content-Type": "application/json", "X-Platform-Model": modelOptionName(requestConfig.model), "X-Platform-Protocol": requestConfig.apiFormat, "X-Idempotency-Key": nanoid() }, signal: options?.signal },
+        { headers: { "Content-Type": "application/json", "X-Platform-Model": modelOptionName(requestConfig.model), "X-Platform-Protocol": requestConfig.apiFormat, "X-Idempotency-Key": nanoid(), ...(options?.featureOrderId ? { "X-Image-Feature-Order-ID": options.featureOrderId } : {}) }, signal: options?.signal },
     );
     const content = responseText(response.data);
     if (!content) throw new Error("视频理解模型没有返回可解析的内容");

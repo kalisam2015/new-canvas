@@ -11,6 +11,7 @@ import { AuthSessionInit } from "@/components/layout/auth-session-init";
 import { AccountDialog } from "@/components/layout/account-dialog";
 import { AppConfigModal } from "@/components/layout/app-config-modal";
 import { RechargeDialog } from "@/components/layout/recharge-dialog";
+import { useUserPreferencesSync } from "@/hooks/use-user-preferences-sync";
 import { getAntThemeConfig } from "@/lib/app-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { usePlatformModelStore } from "@/stores/use-platform-model-store";
@@ -45,6 +46,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
                 <App>
                     <QueryClientProvider client={queryClient}>
                         <AuthSessionInit />
+                        <UserPreferencesBootstrap />
                         <ClientRootInit>{children}</ClientRootInit>
                         <AuthDialog />
                         <AccountDialog />
@@ -55,4 +57,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
             </ProConfigProvider>
         </ConfigProvider>
     );
+}
+
+function UserPreferencesBootstrap() {
+    useUserPreferencesSync();
+    return null;
 }

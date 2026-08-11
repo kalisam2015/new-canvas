@@ -10,15 +10,17 @@ import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
-import { modelOptionLabel, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { modelOptionLabel, resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
 import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { imageBillingParameters, requestEdit, requestGeneration } from "@/services/api/image";
-import { deleteStoredImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { requestEdit, requestGeneration, requestImageQuestion, type AiTextMessage } from "@/services/api/image";
+import { getAdminSystemPromptTemplates, getSystemPromptContent } from "@/services/api/system-prompts";
+import { deleteStoredImages, imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
-import { useGenerationAccess } from "@/hooks/use-generation-access";
+import { useUserStore } from "@/stores/use-user-store";
+import { completeImageFeatureOrder, getGenerationOrder, getGenerationReady, startImageFeatureOrder, type ImageFeatureCode } from "@/services/api/billing";
 import type { ReferenceImage } from "@/types/image";
 
 type GeneratedImage = {
@@ -34,7 +36,7 @@ type GeneratedImage = {
 
 type GenerationResult = {
     id: string;
-    status: "pending" | "success" | "failed";
+    status: "pending" | "success" | "failed" | "recovering";
     image?: GeneratedImage;
     error?: string;
 };
@@ -54,7 +56,10 @@ type GenerationLog = {
     imageCount: number;
     size: string;
     quality: string;
-    status: "成功" | "失败";
+    status: "成功" | "失败" | "待恢复";
+    referenceMode?: ReferenceMode;
+    competitorReferences?: ReferenceImage[];
+    productReferences?: ReferenceImage[];
     images: GeneratedImage[];
     thumbnails: string[];
 };
@@ -62,10 +67,132 @@ type GenerationLog = {
 type GenerationLogConfig = Pick<AiConfig, "model" | "imageModel" | "quality" | "size" | "count">;
 
 type UpdateAiConfig = <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
+type ReferenceMode = "normal" | "competitor" | "detail";
+type ReferenceTarget = "normal" | "competitor" | "product";
+type DetailPromptConfig = { planner: string; generation: string };
+type GenerationStage = "planning" | "generating" | null;
+type DetailColumnCount = 3 | 4 | 5;
+type DetailPlanModule = { id?: string; type?: string; title?: string; subtitle?: string; height?: number; sourceImageIndexes?: number[]; visualPrompt?: string };
+type DetailPlan = { modules: DetailPlanModule[] };
 
 const LOG_STORE_KEY = "infinite-canvas:image_generation_logs";
 const RESULT_ACTION_BUTTON_CLASS = "min-w-0 px-1.5 [&_.ant-btn-icon]:shrink-0 [&>span:last-child]:min-w-0 [&>span:last-child]:truncate";
 const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
+async function createDetailPlan(config: AiConfig, model: string, requirement: string, references: ReferenceImage[], featureOrderId: string, plannerPrompt: string, columns: DetailColumnCount) {
+    const images = await Promise.all(references.map(async (reference) => imageToDataUrl(reference)));
+    const referenceContent = images.flatMap((url, index) => [
+        { type: "text" as const, text: `参考图${index + 1}（只能使用这张图中实际可见的角度和细节）：` },
+        { type: "image_url" as const, image_url: { url } },
+    ]);
+    const messages: AiTextMessage[] = [
+        {
+            role: "system",
+            content: `${plannerPrompt}\n\n【系统输出要求】你必须只返回一个有效 JSON 对象，不要输出解释、标题或 Markdown 代码块。格式：{"modules":[{"id":"m1","type":"hero","title":"","subtitle":"","height":900,"sourceImageIndexes":[1],"visualPrompt":""}]}。modules 必须为 10-18 个，并按最终阅读顺序排列；height 只能是 600、750、900、1000、1125、1280；sourceImageIndexes 只能引用实际传入且可见的参考图；visualPrompt 必须说明本模块如何承接上一模块并引出下一模块。`,
+        },
+        {
+            role: "user",
+            content: [{ type: "text", text: `总览布局：严格使用 ${columns} 列等宽网格。\n用户需求：${requirement || "用户未补充文字要求，请完全根据商品参考图自动完成策划。"}` }, ...referenceContent],
+        },
+    ];
+    return requestImageQuestion({ ...config, model }, messages, () => {}, { featureOrderId });
+}
+
+function buildDetailImagePrompt(template: string, requirement: string, plan: string, columns: DetailColumnCount) {
+    return `${template}\n\n本次总览必须严格使用 ${columns} 列等宽网格。\n\n用户需求：${requirement || "用户未补充文字要求，请完全根据商品参考图与视觉策划生成。"}\n\n详情页视觉策划：${plan}`;
+}
+
+function parseDetailPromptConfig(content: string): DetailPromptConfig {
+    try {
+        const value = JSON.parse(content) as Partial<DetailPromptConfig>;
+        return { planner: value.planner?.trim() || "", generation: value.generation?.trim() || "" };
+    } catch {
+        return { planner: "", generation: "" };
+    }
+}
+
+function parseDetailPlan(content: string): DetailPlan {
+    const normalized = content.replace(/```json|```/gi, "").trim();
+    const start = normalized.indexOf("{");
+    const end = normalized.lastIndexOf("}");
+    if (start < 0 || end <= start) throw new Error("文本策划未返回结构化详情模块方案");
+    let parsed: Partial<DetailPlan>;
+    try {
+        parsed = JSON.parse(normalized.slice(start, end + 1)) as Partial<DetailPlan>;
+    } catch {
+        throw new Error("文本策划结果不是有效的详情模块方案");
+    }
+    const modules = Array.isArray(parsed.modules) ? parsed.modules.filter((item): item is DetailPlanModule => Boolean(item && typeof item === "object")) : [];
+    if (modules.length < 10 || modules.length > 18) throw new Error(`详情模块数量无效：应为10–18张，当前为${modules.length}张`);
+    return { modules: modules.map((item, index) => ({ ...item, id: item.id || `detail-${index + 1}`, height: normalizeDetailHeight(item.height) })) };
+}
+
+function normalizeDetailHeight(value: number | undefined) {
+    const options = [600, 750, 900, 1000, 1125, 1280];
+    const target = Math.max(600, Math.min(1280, Number(value) || 900));
+    return options.reduce((best, item) => Math.abs(item - target) < Math.abs(best - target) ? item : best, options[0]);
+}
+
+async function generateDetailMaster(config: AiConfig, model: string, plan: DetailPlan, references: ReferenceImage[], featureOrderId: string, generationPrompt: string, columns: DetailColumnCount, onProgress: (completed: number, total: number) => void) {
+    const runModule = async (module: DetailPlanModule, index: number, finalFeatureOrder = false) => {
+        const sourceIndexes = (module.sourceImageIndexes || []).map((value) => Number(value) - 1).filter((value) => value >= 0 && value < references.length);
+        const sourceReferences = (sourceIndexes.length ? sourceIndexes : [0]).map((value) => references[value]).filter(Boolean);
+        if (!sourceReferences.length) throw new Error(`模块${index + 1}缺少可用参考图`);
+        const height = normalizeDetailHeight(module.height);
+        const requestHeight = Math.max(656, Math.ceil((height / 750 * 1024) / 16) * 16);
+        const modulePrompt = `${generationPrompt}\n\n本次只生成一个独立详情模块，不要生成总览拼版。\n模块编号：${index + 1}\n模块类型：${module.type || "电商详情模块"}\n模块标题：${module.title || ""}\n模块说明：${module.subtitle || ""}\n模块视觉要求：${module.visualPrompt || "以参考图中可见的商品角度和细节完成高级电商构图。"}\n成品逻辑尺寸：750×${height}，当前草稿请求尺寸：1024×${requestHeight}。\n严格禁止生成参考图中没有展示的背面、底部、内部结构、材质断面、测试数据、认证、功效或其他商品细节；只能使用传入参考图中实际可见的内容。`;
+        const result = await requestEdit({ ...config, model, count: "1", size: `1024x${requestHeight}`, quality: "medium", background: "" }, modulePrompt, sourceReferences, undefined, { featureOrderId, finalFeatureOrder });
+        const image = result[0];
+        if (!image) throw new Error(`模块${index + 1}未返回图片`);
+        const meta = await readImageMeta(image.dataUrl);
+        onProgress(index + 1, plan.modules.length);
+        return { id: image.id, dataUrl: image.dataUrl, durationMs: 0, width: meta.width, height: meta.height, bytes: getDataUrlByteSize(image.dataUrl) } satisfies GeneratedImage;
+    };
+    const draftModules = plan.modules.slice(0, -1);
+    const completedModules: GeneratedImage[] = [];
+    for (let start = 0; start < draftModules.length; start += 3) {
+        const batch = await Promise.all(draftModules.slice(start, start + 3).map((module, offset) => runModule(module, start + offset)));
+        completedModules.push(...batch);
+    }
+    completedModules.push(await runModule(plan.modules[plan.modules.length - 1], plan.modules.length - 1, true));
+    return composeDetailMaster(completedModules, plan.modules, columns);
+}
+
+async function composeDetailMaster(images: GeneratedImage[], modules: DetailPlanModule[], columns: DetailColumnCount) {
+    const masterWidth = 1024;
+    const gap = 8;
+    const columnWidth = Math.floor((masterWidth - gap * (columns - 1)) / columns);
+    const bins = Array.from({ length: columns }, () => ({ height: 0, items: [] as Array<{ image: GeneratedImage; module: DetailPlanModule; y: number }> }));
+    modules.map((module, index) => ({ module, image: images[index], height: normalizeDetailHeight(module.height) })).sort((a, b) => b.height - a.height).forEach(({ image, module, height }) => {
+        const bin = bins.reduce((best, current) => current.height < best.height ? current : best, bins[0]);
+        const y = bin.height;
+        bin.items.push({ image, module, y });
+        bin.height += Math.round((height / 750) * columnWidth) + gap;
+    });
+    const masterHeight = Math.max(...bins.map((bin) => bin.height), 1) - gap;
+    const canvas = document.createElement("canvas");
+    canvas.width = masterWidth;
+    canvas.height = masterHeight;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("无法创建详情图总览画布");
+    context.fillStyle = "#f3efe8";
+    context.fillRect(0, 0, masterWidth, masterHeight);
+    await Promise.all(bins.flatMap((bin, column) => bin.items.map(async ({ image, module, y }) => {
+        const source = new window.Image();
+        await new Promise<void>((resolve, reject) => { source.onload = () => resolve(); source.onerror = () => reject(new Error("无法读取详情模块图片")); source.src = image.dataUrl; });
+        const height = Math.round((normalizeDetailHeight(module.height) / 750) * columnWidth);
+        drawImageCover(context, source, column * (columnWidth + gap), y, columnWidth, height);
+    })));
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+    const meta = await readImageMeta(dataUrl);
+    return { id: nanoid(), dataUrl, durationMs: images.reduce((total, image) => total + image.durationMs, 0), width: meta.width, height: meta.height, bytes: getDataUrlByteSize(dataUrl) } satisfies GeneratedImage;
+}
+
+function drawImageCover(context: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, width: number, height: number) {
+    const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+    const drawWidth = image.naturalWidth * scale;
+    const drawHeight = image.naturalHeight * scale;
+    context.drawImage(image, x + (width - drawWidth) / 2, y + (height - drawHeight) / 2, drawWidth, drawHeight);
+}
 
 export default function ImagePage() {
     const { message } = App.useApp();
@@ -76,13 +203,18 @@ export default function ImagePage() {
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const ensureGenerationAccess = useGenerationAccess();
     const addAsset = useAssetStore((state) => state.addAsset);
+    const isAdmin = useUserStore((state) => state.user?.role === "admin");
     const [prompt, setPrompt] = useState("");
     const [references, setReferences] = useState<ReferenceImage[]>([]);
+    const [referenceMode, setReferenceMode] = useState<ReferenceMode>("normal");
+    const [competitorReferences, setCompetitorReferences] = useState<ReferenceImage[]>([]);
+    const [productReferences, setProductReferences] = useState<ReferenceImage[]>([]);
     const [results, setResults] = useState<GenerationResult[]>([]);
     const [logs, setLogs] = useState<GenerationLog[]>([]);
     const [running, setRunning] = useState(false);
+    const [generationStage, setGenerationStage] = useState<GenerationStage>(null);
+    const [detailColumns, setDetailColumns] = useState<DetailColumnCount>(4);
     const [logsOpen, setLogsOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
@@ -93,6 +225,8 @@ export default function ImagePage() {
     const [previewLog, setPreviewLog] = useState<GenerationLog | null>(null);
     const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
     const [isReferenceDragActive, setIsReferenceDragActive] = useState(false);
+    const [dragReferenceTarget, setDragReferenceTarget] = useState<ReferenceTarget>("normal");
+    const [uploadTarget, setUploadTarget] = useState<ReferenceTarget>("normal");
     const [autoRunToken, setAutoRunToken] = useState(0);
     const imageCommand = useWorkbenchAgentStore((state) => state.imageCommand);
     const clearImageCommand = useWorkbenchAgentStore((state) => state.clearImageCommand);
@@ -102,8 +236,36 @@ export default function ImagePage() {
     const generationStartRef = useRef(false);
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
-    const canGenerate = Boolean(prompt.trim());
-    const generationCount = Math.max(1, Math.min(10, Number(config.count) || 1));
+    const detailPlannerModel = resolveModelForCapability(effectiveConfig, undefined, "text");
+    const canGenerate = referenceMode === "competitor" ? competitorReferences.length > 0 && productReferences.length > 0 : referenceMode === "detail" ? references.length > 0 : Boolean(prompt.trim());
+    const generationStageLabel = generationStage === "planning" ? "正在理解商品" : "正在生成图片";
+    const generateButtonLabel =
+        running
+            ? generationStageLabel
+            : canGenerate
+              ? "开始生成"
+              : referenceMode === "competitor"
+                ? "请上传竞品图和商品图"
+                : referenceMode === "detail"
+                  ? !references.length
+                    ? "请上传商品参考图"
+                    : "开始生成"
+                  : "请填写提示词";
+    const generationCount = referenceMode === "detail" ? 1 : Math.max(1, Math.min(10, Number(config.count) || 1));
+    const requestReferences = () => (referenceMode === "competitor" ? [...competitorReferences, ...productReferences] : references);
+    const featureCode: ImageFeatureCode = referenceMode === "detail" ? "image.detail" : referenceMode === "competitor" ? "image.competitor" : "image.normal";
+
+    const warnAdminIfCompetitorPromptMissing = async () => {
+        if (!isAdmin || referenceMode !== "competitor") return;
+        try {
+            const item = (await getAdminSystemPromptTemplates()).items.find((value) => value.key === "image.competitor_remix");
+            if (!item?.enabled || !item.content.trim()) {
+                message.warning("竞品复刻内置提示词未启用或内容为空，请到管理系统 > 内置提示词管理配置。");
+            }
+        } catch {
+            // 普通生成不因为管理端提示词检查失败而中断。
+        }
+    };
 
     useEffect(() => {
         if (!running || !startedAt) return;
@@ -115,7 +277,13 @@ export default function ImagePage() {
         void refreshLogs();
     }, []);
 
-    const addReferences = async (files?: FileList | null) => {
+    const appendReferences = (target: ReferenceTarget, nextReferences: ReferenceImage[]) => {
+        if (target === "competitor") setCompetitorReferences((value) => [...value, ...nextReferences]);
+        else if (target === "product") setProductReferences((value) => [...value, ...nextReferences]);
+        else setReferences((value) => [...value, ...nextReferences]);
+    };
+
+    const addReferences = async (files?: FileList | null, target: ReferenceTarget = referenceMode === "competitor" ? "product" : "normal") => {
         const imageFiles = Array.from(files || []).filter((file) => file.type.startsWith("image/"));
         const nextReferences = await Promise.all(
             imageFiles.map(async (file) => {
@@ -123,10 +291,10 @@ export default function ImagePage() {
                 return { id: nanoid(), name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
             }),
         );
-        setReferences((value) => [...value, ...nextReferences]);
+        appendReferences(target, nextReferences);
     };
 
-    const addReferencesFromClipboard = async () => {
+    const addReferencesFromClipboard = async (target: ReferenceTarget = referenceMode === "competitor" ? "product" : "normal") => {
         try {
             const items = await navigator.clipboard.read();
             const blobs = await Promise.all(items.flatMap((item) => item.types.filter((type) => type.startsWith("image/")).map((type) => item.getType(type))));
@@ -140,7 +308,7 @@ export default function ImagePage() {
                     return { id: nanoid(), name: `clipboard-${index + 1}.png`, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey };
                 }),
             );
-            setReferences((value) => [...value, ...nextReferences]);
+            appendReferences(target, nextReferences);
             message.success(`已读取 ${nextReferences.length} 张参考图`);
         } catch {
             message.error("剪切板里没有可读取的图片");
@@ -154,45 +322,118 @@ export default function ImagePage() {
             const agentTaskId = agentTaskIdRef.current;
             agentTaskIdRef.current = undefined;
             const text = prompt.trim();
-            if (!text) {
+            if (!text && referenceMode === "normal") {
                 message.error("请输入生图提示词");
                 if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "请输入生图提示词" });
                 return;
             }
-            if (!(await ensureGenerationAccess("image", model, { operation: references.length ? "edit" : "generate", count: generationCount, ...imageBillingParameters(effectiveConfig) }))) {
-                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "需要登录或账户额度不足" });
+            const activeReferences = requestReferences();
+            if (referenceMode === "competitor" && (!competitorReferences.length || !productReferences.length)) {
+                message.error("请先上传竞品图和我的商品图");
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "请先上传竞品图和我的商品图" });
+                return;
+            }
+            if (referenceMode === "detail" && !references.length) {
+                message.error("请先添加商品参考图");
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "请先添加商品参考图" });
                 return;
             }
             if (!isAiConfigReady(effectiveConfig, model)) {
-                message.warning("请先完成配置");
+                message.warning("请先完成生图模型配置");
                 openConfigDialog(true);
-                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图配置不完整" });
                 return;
             }
-
+            if (referenceMode === "detail" && !isAiConfigReady(effectiveConfig, detailPlannerModel)) {
+                message.warning("请先完成默认文本模型配置");
+                openConfigDialog(true);
+                return;
+            }
+            try {
+                if (referenceMode === "detail") {
+                    try {
+                        await getGenerationReady("text", detailPlannerModel);
+                    } catch (error) {
+                        throw new Error(`详情图第 1 步配置失败：文本视觉策划模型或文本渠道未配置。${error instanceof Error ? error.message : ""}`);
+                    }
+                }
+                try {
+                    await getGenerationReady("image", model);
+                } catch (error) {
+                    throw new Error(`详情图第 2 步配置失败：最终生图模型或生图渠道未配置。${error instanceof Error ? error.message : ""}`);
+                }
+            } catch (error) {
+                const detail = error instanceof Error ? error.message : "详情图执行配置未完成";
+                message.error(detail);
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: detail });
+                return;
+            }
+            let detailPlannerPrompt = "";
+            let detailGenerationPrompt = "";
+            if (referenceMode === "detail") {
+                const detailPrompt = parseDetailPromptConfig(await getSystemPromptContent("image.detail"));
+                detailPlannerPrompt = detailPrompt.planner;
+                detailGenerationPrompt = detailPrompt.generation;
+                if (!detailPlannerPrompt || !detailGenerationPrompt) {
+                    const detail = "详情图内置提示词未启用或内容为空，请联系管理员配置。";
+                    message.error(detail);
+                    if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: detail });
+                    return;
+                }
+            }
+            await warnAdminIfCompetitorPromptMissing();
             const snapshot = buildRequestSnapshot();
             if (!snapshot) {
                 if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: "生图参数无效" });
                 return;
             }
-
-            setElapsedMs(0);
-            setRunning(true);
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
-            setPreviewLog(null);
-            setResults(Array.from({ length: generationCount }, () => ({ id: nanoid(), status: "pending" })));
+            let featureOrderId = "";
+            try {
+                const requestedCount = referenceMode === "detail" ? 1 : generationCount;
+                featureOrderId = (await startImageFeatureOrder(featureCode, requestedCount, nanoid())).id;
+            } catch (error) {
+                const detail = error instanceof Error ? error.message : "创建功能订单失败";
+                message.error(detail);
+                if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: detail });
+                return;
+            }
             const batchStartedAt = performance.now();
+            setElapsedMs(0);
             setStartedAt(batchStartedAt);
+            setRunning(true);
+            setGenerationStage(referenceMode === "detail" ? "planning" : "generating");
+            setPreviewLog(null);
+            setResults(Array.from({ length: referenceMode === "detail" ? 1 : generationCount }, () => ({ id: nanoid(), status: "pending" })));
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
 
-            const tasks = Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot));
+            let detailPlan = "";
+            
+            if (referenceMode === "detail") {
+                try {
+                    detailPlan = await createDetailPlan(effectiveConfig, detailPlannerModel, text, activeReferences, featureOrderId, detailPlannerPrompt, detailColumns);
+                } catch (error) {
+                    await completeImageFeatureOrder(featureOrderId, 0);
+                    const detail = `详情图第 1 步失败：商品图片理解与视觉策划未完成。${error instanceof Error ? error.message : ""}`;
+                    setResults([{ id: nanoid(), status: "failed", error: detail }]);
+                    message.error(detail);
+                    if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: detail });
+                    return;
+                }
+                setGenerationStage("generating");
+            }
+            if (referenceMode === "detail") snapshot.text = buildDetailImagePrompt(detailGenerationPrompt, text, detailPlan.slice(0, 6000), detailColumns);
 
-            const result = await Promise.allSettled(tasks);
+            const result = await Promise.allSettled(Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot, featureOrderId)));
             const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
             const successCount = successImages.length;
-            const failCount = generationCount - successCount;
+            await completeImageFeatureOrder(featureOrderId, successCount);
+            const order = await getGenerationOrder(featureOrderId).catch(() => undefined);
+            const awaitingResult = successCount === 0 && (order?.status === "submitted" || order?.status === "processing" || (order?.status === "completed" && (order.successfulCount || 0) > 0));
+            const failCount = (referenceMode === "detail" ? 1 : generationCount) - successCount;
             const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
             const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? "生成失败" : undefined;
-            if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
+            if (successImages.length) setResults(successImages.map((image) => ({ id: image.id, status: "success", image })));
+            if (!successImages.length && failed) setResults([{ id: nanoid(), status: awaitingResult ? "recovering" : "failed", error }]);
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount || awaitingResult ? undefined : error });
 
             try {
             const logImages = await Promise.all(
@@ -207,19 +448,25 @@ export default function ImagePage() {
                     model,
                     config: { ...snapshot.config, count: String(generationCount) },
                     references: snapshot.references,
+                    referenceMode: snapshot.mode,
+                    competitorReferences: snapshot.competitorReferences,
+                    productReferences: snapshot.productReferences,
                     durationMs: performance.now() - batchStartedAt,
                     successCount,
                     failCount,
-                    status: successCount ? "成功" : "失败",
+                    status: successCount ? "成功" : awaitingResult ? "待恢复" : "失败",
                     images: logImages,
                 }),
             );
-            successCount ? message.success("图片已生成") : message.error(failed?.reason instanceof Error ? failed.reason.message : "生成失败");
+            successCount ? message.success("图片已生成") : awaitingResult ? message.warning("上游已接收本次生成，结果仍在确认中，请不要重复生成") : message.error(failed?.reason instanceof Error ? failed.reason.message : "生成失败");
             } finally {
                 setRunning(false);
+                setGenerationStage(null);
             }
         } finally {
             generationStartRef.current = false;
+            setRunning(false);
+            setGenerationStage(null);
         }
     };
 
@@ -284,6 +531,12 @@ export default function ImagePage() {
     const createSession = () => {
         setPrompt("");
         setReferences([]);
+        setReferenceMode("normal");
+        setDetailColumns(4);
+        setCompetitorReferences([]);
+        setProductReferences([]);
+        setDragReferenceTarget("normal");
+        setUploadTarget("normal");
         setResults([]);
         setElapsedMs(0);
         setStartedAt(0);
@@ -312,7 +565,10 @@ export default function ImagePage() {
         setPreviewLog(log);
         setLogsOpen(false);
         setPrompt(log.prompt);
-        setReferences(log.references || []);
+        setReferenceMode(log.referenceMode || "normal");
+        setReferences(log.referenceMode === "competitor" ? [] : log.references || []);
+        setCompetitorReferences(log.competitorReferences || []);
+        setProductReferences(log.productReferences || []);
         if (log.config.imageModel || log.model) updateConfig("imageModel", log.config.imageModel || log.model);
         if (log.config.quality) updateConfig("quality", log.config.quality);
         if (log.config.size) updateConfig("size", log.config.size);
@@ -322,7 +578,7 @@ export default function ImagePage() {
 
     const buildRequestSnapshot = () => {
         const text = prompt.trim();
-        if (!text) {
+        if (!text && referenceMode === "normal") {
             message.error("请输入生图提示词");
             return null;
         }
@@ -331,13 +587,29 @@ export default function ImagePage() {
             openConfigDialog(true);
             return null;
         }
-        return { text, config: { ...effectiveConfig, model, count: "1" }, references: [...references] };
+        if (referenceMode === "competitor" && (!competitorReferences.length || !productReferences.length)) {
+            message.error("请先上传竞品图和我的商品图");
+            return null;
+        }
+        if (referenceMode === "detail" && !references.length) {
+            message.error("请先添加商品参考图");
+            return null;
+        }
+        return {
+            text,
+            config: referenceMode === "detail" ? { ...effectiveConfig, model, count: "1", quality: "auto", background: "" } : { ...effectiveConfig, model, count: "1" },
+            references: requestReferences(),
+            mode: referenceMode,
+            competitorReferences: [...competitorReferences],
+            productReferences: [...productReferences],
+        };
     };
 
-    const runGenerationSlot = async (index: number, snapshot: { text: string; config: AiConfig; references: ReferenceImage[] }) => {
+    const runGenerationSlot = async (index: number, snapshot: { text: string; config: AiConfig; references: ReferenceImage[]; mode: ReferenceMode }, featureOrderId: string) => {
         const itemStartedAt = performance.now();
         try {
-            const result = snapshot.references.length ? await requestEdit(snapshot.config, snapshot.text, snapshot.references) : await requestGeneration(snapshot.config, snapshot.text);
+            const options = { ...(snapshot.mode === "competitor" ? { builtinPromptKey: "image.competitor_remix" } : {}), featureOrderId, ...(snapshot.mode === "detail" ? { finalFeatureOrder: true } : {}) };
+            const result = snapshot.references.length ? await requestEdit(snapshot.config, snapshot.text, snapshot.references, undefined, options) : await requestGeneration(snapshot.config, snapshot.text, options);
             const image = result[0];
             if (!image) throw new Error("接口没有返回图片");
             const meta = await readImageMeta(image.dataUrl);
@@ -345,7 +617,12 @@ export default function ImagePage() {
             setResults((value) => updateResultAt(value, index, { status: "success", image: nextImage }));
             return nextImage;
         } catch (error) {
-            setResults((value) => updateResultAt(value, index, { status: "failed", error: error instanceof Error ? error.message : "生成失败" }));
+            const detail = error instanceof Error ? error.message : "生成失败";
+            const order = await getGenerationOrder(featureOrderId).catch(() => undefined);
+            const awaitingResult = order?.status === "submitted" || order?.status === "processing" || (order?.status === "completed" && (order.successfulCount || 0) > 0);
+            const displayMessage = order?.status === "completed" ? "图片已生成并完成计费，但当前页面未能取得图片结果。请不要重复生成，可在使用日志查看订单状态。" : "上游已接收本次生成，结果仍在确认中。请不要重复生成，可稍后在使用日志查看订单状态。";
+            const failureMessage = snapshot.mode === "detail" ? `详情图第 2 步失败：最终详情图生成未完成。${detail}` : detail;
+            setResults((value) => updateResultAt(value, index, awaitingResult ? { status: "recovering", error: displayMessage } : { status: "failed", error: failureMessage }));
             throw error;
         }
     };
@@ -353,12 +630,64 @@ export default function ImagePage() {
     const retryResult = async (index: number) => {
         const snapshot = buildRequestSnapshot();
         if (!snapshot) return;
-        if (!(await ensureGenerationAccess("image", snapshot.config.model, { operation: snapshot.references.length ? "edit" : "generate", count: 1, ...imageBillingParameters(snapshot.config) }))) return;
+        if (snapshot.mode === "detail" && !isAiConfigReady(effectiveConfig, detailPlannerModel)) {
+            message.warning("请先完成默认文本模型配置");
+            openConfigDialog(true);
+            return;
+        }
+        try {
+            const checks = [getGenerationReady("image", snapshot.config.model)];
+            if (snapshot.mode === "detail") checks.push(getGenerationReady("text", detailPlannerModel));
+            await Promise.all(checks);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "执行模型未配置");
+            return;
+        }
+        let detailPlannerPrompt = "";
+        let detailGenerationPrompt = "";
+        if (snapshot.mode === "detail") {
+            const detailPrompt = parseDetailPromptConfig(await getSystemPromptContent("image.detail"));
+            detailPlannerPrompt = detailPrompt.planner;
+            detailGenerationPrompt = detailPrompt.generation;
+            if (!detailPlannerPrompt || !detailGenerationPrompt) {
+                message.error("详情图内置提示词未启用或内容为空，请联系管理员配置。");
+                return;
+            }
+        }
+        let featureOrderId = "";
+        try {
+            featureOrderId = (await startImageFeatureOrder(snapshot.mode === "detail" ? "image.detail" : snapshot.mode === "competitor" ? "image.competitor" : "image.normal", 1, nanoid())).id;
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "创建功能订单失败");
+            return;
+        }
+        const retryStartedAt = performance.now();
+        setElapsedMs(0);
+        setStartedAt(retryStartedAt);
+        setRunning(true);
+        setGenerationStage(snapshot.mode === "detail" ? "planning" : "generating");
         setPreviewLog(null);
         setResults((value) => updateResultAt(value, index, { status: "pending", error: undefined, image: undefined }));
-        const retryStartedAt = performance.now();
+        if (snapshot.mode === "detail") {
+            try {
+                const planContent = await createDetailPlan(effectiveConfig, detailPlannerModel, snapshot.text, snapshot.references, featureOrderId, detailPlannerPrompt, detailColumns);
+                snapshot.text = buildDetailImagePrompt(detailGenerationPrompt, snapshot.text, planContent.slice(0, 6000), detailColumns);
+                setGenerationStage("generating");
+            } catch (error) {
+                await completeImageFeatureOrder(featureOrderId, 0);
+                const detail = `详情图第 1 步失败：商品图片理解与视觉策划未完成。${error instanceof Error ? error.message : ""}`;
+                setResults((value) => updateResultAt(value, index, { status: "failed", error: detail }));
+                message.error(detail);
+                setRunning(false);
+                setGenerationStage(null);
+                return;
+            }
+            setGenerationStage("generating");
+        }
         try {
-            const image = await runGenerationSlot(index, snapshot);
+            const image = await runGenerationSlot(index, snapshot, featureOrderId);
+            await completeImageFeatureOrder(featureOrderId, 1);
+            featureOrderId = "";
             const stored = await uploadImage(image.dataUrl);
             const logImage = { ...image, dataUrl: stored.url, storageKey: stored.storageKey, width: stored.width, height: stored.height, bytes: stored.bytes, mimeType: stored.mimeType };
             setResults((value) => updateResultAt(value, index, { image: { ...image, dataUrl: stored.url, storageKey: stored.storageKey } }));
@@ -368,6 +697,9 @@ export default function ImagePage() {
                     model,
                     config: { ...snapshot.config, count: "1" },
                     references: snapshot.references,
+                    referenceMode: snapshot.mode,
+                    competitorReferences: snapshot.competitorReferences,
+                    productReferences: snapshot.productReferences,
                     durationMs: performance.now() - retryStartedAt,
                     successCount: 1,
                     failCount: 0,
@@ -378,6 +710,10 @@ export default function ImagePage() {
             message.success("重试成功");
         } catch {
             // runGenerationSlot 已经把结果状态更新为 failed
+        } finally {
+            if (featureOrderId) await completeImageFeatureOrder(featureOrderId, 0);
+            setRunning(false);
+            setGenerationStage(null);
         }
     };
 
@@ -415,9 +751,24 @@ export default function ImagePage() {
                         </div>
 
                         <div className="mt-6 space-y-5">
+                            <div className="grid grid-cols-3 border-b border-stone-200 text-sm dark:border-stone-800">
+                                <button type="button" className={`relative px-2 pb-3 font-medium transition ${referenceMode === "normal" ? "text-stone-950 dark:text-stone-100" : "text-stone-400 hover:text-stone-700 dark:text-stone-500 dark:hover:text-stone-300"}`} onClick={() => setReferenceMode("normal")}>
+                                    普通生图
+                                    {referenceMode === "normal" ? <span className="absolute inset-x-3 bottom-0 h-px bg-current" /> : null}
+                                </button>
+                                <button type="button" className={`relative px-2 pb-3 font-medium transition ${referenceMode === "competitor" ? "text-stone-950 dark:text-stone-100" : "text-stone-400 hover:text-stone-700 dark:text-stone-500 dark:hover:text-stone-300"}`} onClick={() => setReferenceMode("competitor")}>
+                                    竞品复刻
+                                    {referenceMode === "competitor" ? <span className="absolute inset-x-3 bottom-0 h-px bg-current" /> : null}
+                                </button>
+                                <button type="button" className={`relative px-2 pb-3 font-medium transition ${referenceMode === "detail" ? "text-stone-950 dark:text-stone-100" : "text-stone-400 hover:text-stone-700 dark:text-stone-500 dark:hover:text-stone-300"}`} onClick={() => setReferenceMode("detail")}>
+                                    详情图生成
+                                    {referenceMode === "detail" ? <span className="absolute inset-x-3 bottom-0 h-px bg-current" /> : null}
+                                </button>
+                            </div>
+
                             <div>
                                 <div className="mb-2 flex items-center justify-between gap-3">
-                                    <span className="text-base font-semibold">提示词</span>
+                                    <span className="text-base font-semibold">{referenceMode === "competitor" ? "补充提示词（可选）" : referenceMode === "detail" ? "产品描述和需求（可选）" : "提示词"}</span>
                                     <div className="flex gap-2">
                                         <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => setPromptDialogOpen(true)}>
                                             查看提示词库
@@ -427,71 +778,93 @@ export default function ImagePage() {
                                         </Button>
                                     </div>
                                 </div>
-                                <Input.TextArea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={7} placeholder="描述画面主体、风格、构图、光线和用途" />
+                                <Input.TextArea
+                                    value={prompt}
+                                    onChange={(event) => setPrompt(event.target.value)}
+                                    rows={referenceMode === "competitor" ? 4 : referenceMode === "detail" ? 6 : 7}
+                                    placeholder={referenceMode === "competitor" ? "例如：改为暖色背景，突出商品材质，保留简洁促销氛围" : referenceMode === "detail" ? "可以不填写，系统会根据商品参考图自动识别品类、卖点、场景和视觉风格" : "描述画面主体、风格、构图、光线和用途"}
+                                />
+                                {referenceMode === "competitor" ? <div className="mt-1.5 text-xs text-stone-500 dark:text-stone-400">会在管理员配置的默认复刻规则基础上追加本次要求。</div> : null}
+                                {referenceMode === "detail" ? <div className="mt-1.5 text-xs text-stone-500 dark:text-stone-400">不填写时系统将完全根据参考图自动策划；填写内容只用于补充指定风格、卖点或使用场景。</div> : null}
                             </div>
 
                             <div className="min-w-0">
                                 <div className="mb-2 flex items-center justify-between gap-3">
-                                    <span className="text-base font-semibold">参考图</span>
-                                    <div className="flex gap-2">
+                                    <span className="text-base font-semibold">{referenceMode === "detail" ? "商品参考图" : "参考图"}</span>
+                                    {referenceMode !== "competitor" ? <div className="flex gap-2">
                                         <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={() => void addReferencesFromClipboard()}>
                                             剪切板
                                         </Button>
-                                        <Button size="small" icon={<Upload className="size-3.5" />} onClick={() => fileInputRef.current?.click()}>
+                                        <Button
+                                            size="small"
+                                            icon={<Upload className="size-3.5" />}
+                                            onClick={() => {
+                                                setUploadTarget("normal");
+                                                fileInputRef.current?.click();
+                                            }}
+                                        >
                                             上传
                                         </Button>
+                                    </div> : null}
+                                </div>
+                                {referenceMode !== "competitor" ? (
+                                    <div
+                                        className={`hover-scrollbar hover-scrollbar-hint relative flex min-h-24 w-full min-w-0 max-w-full gap-2 overflow-x-scroll overflow-y-hidden rounded-lg border border-dashed p-2 pb-3 overscroll-x-contain transition-colors ${isReferenceDragActive && dragReferenceTarget === "normal" ? "border-stone-900 bg-stone-100/80 dark:border-stone-100 dark:bg-stone-900/80" : "border-stone-300 dark:border-stone-700"}`}
+                                        onDragEnter={(event) => {
+                                            event.preventDefault();
+                                            dragDepthRef.current += 1;
+                                            setDragReferenceTarget("normal");
+                                            if (event.dataTransfer.types.includes("Files")) setIsReferenceDragActive(true);
+                                        }}
+                                        onDragOver={(event) => {
+                                            event.preventDefault();
+                                            event.dataTransfer.dropEffect = "copy";
+                                        }}
+                                        onDragLeave={(event) => {
+                                            event.preventDefault();
+                                            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+                                            if (!dragDepthRef.current) setIsReferenceDragActive(false);
+                                        }}
+                                        onDrop={(event) => {
+                                            event.preventDefault();
+                                            dragDepthRef.current = 0;
+                                            setIsReferenceDragActive(false);
+                                            void addReferences(event.dataTransfer.files, "normal");
+                                        }}
+                                        onWheel={(event) => {
+                                            if (event.currentTarget.scrollWidth <= event.currentTarget.clientWidth) return;
+                                            event.preventDefault();
+                                            event.currentTarget.scrollLeft += event.deltaY;
+                                        }}
+                                    >
+                                        {references.map((item, index) => (
+                                            <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md border border-stone-200 dark:border-stone-800">
+                                                <img src={item.dataUrl} alt={item.name} className="size-full object-cover" />
+                                                <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">{imageReferenceLabel(index)}</span>
+                                                <ReferenceOrderButtons index={index} total={references.length} onMove={(offset) => setReferences((value) => moveListItem(value, index, offset))} />
+                                                <button
+                                                    type="button"
+                                                    className="absolute right-1 top-1 hidden size-6 items-center justify-center rounded bg-black/60 text-white group-hover:flex"
+                                                    onClick={() => setReferences((value) => value.filter((ref) => ref.id !== item.id))}
+                                                    aria-label="移除参考图"
+                                                >
+                                                    <Trash2 className="size-3.5" />
+                                                </button>
+                                            </div>
+                                        ))}
+                                        {!references.length ? <div className="flex min-w-full items-center justify-center text-sm text-stone-500">{isReferenceDragActive && dragReferenceTarget === "normal" ? "松开即可添加参考图" : "暂无参考图，可将图片拖到这里"}</div> : null}
                                     </div>
-                                </div>
-                                <div
-                                    className={`hover-scrollbar hover-scrollbar-hint relative flex min-h-24 w-full min-w-0 max-w-full gap-2 overflow-x-scroll overflow-y-hidden rounded-lg border border-dashed p-2 pb-3 overscroll-x-contain transition-colors ${isReferenceDragActive ? "border-stone-900 bg-stone-100/80 dark:border-stone-100 dark:bg-stone-900/80" : "border-stone-300 dark:border-stone-700"}`}
-                                    onDragEnter={(event) => {
-                                        event.preventDefault();
-                                        dragDepthRef.current += 1;
-                                        if (event.dataTransfer.types.includes("Files")) setIsReferenceDragActive(true);
-                                    }}
-                                    onDragOver={(event) => {
-                                        event.preventDefault();
-                                        event.dataTransfer.dropEffect = "copy";
-                                    }}
-                                    onDragLeave={(event) => {
-                                        event.preventDefault();
-                                        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-                                        if (!dragDepthRef.current) setIsReferenceDragActive(false);
-                                    }}
-                                    onDrop={(event) => {
-                                        event.preventDefault();
-                                        dragDepthRef.current = 0;
-                                        setIsReferenceDragActive(false);
-                                        void addReferences(event.dataTransfer.files);
-                                    }}
-                                    onWheel={(event) => {
-                                        if (event.currentTarget.scrollWidth <= event.currentTarget.clientWidth) return;
-                                        event.preventDefault();
-                                        event.currentTarget.scrollLeft += event.deltaY;
-                                    }}
-                                >
-                                    {references.map((item, index) => (
-                                        <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md border border-stone-200 dark:border-stone-800">
-                                            <img src={item.dataUrl} alt={item.name} className="size-full object-cover" />
-                                            <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">{imageReferenceLabel(index)}</span>
-                                            <ReferenceOrderButtons index={index} total={references.length} onMove={(offset) => setReferences((value) => moveListItem(value, index, offset))} />
-                                            <button
-                                                type="button"
-                                                className="absolute right-1 top-1 hidden size-6 items-center justify-center rounded bg-black/60 text-white group-hover:flex"
-                                                onClick={() => setReferences((value) => value.filter((ref) => ref.id !== item.id))}
-                                                aria-label="移除参考图"
-                                            >
-                                                <Trash2 className="size-3.5" />
-                                            </button>
-                                        </div>
-                                    ))}
-                                    {!references.length ? <div className="flex min-w-full items-center justify-center text-sm text-stone-500">{isReferenceDragActive ? "松开即可添加参考图" : "暂无参考图，可将图片拖到这里"}</div> : null}
-                                </div>
+                                ) : (
+                                    <div className="grid gap-2">
+                                        <CompetitorReferenceBox title="竞品图" description="只参考构图、排版、背景和促销氛围" target="competitor" items={competitorReferences} active={isReferenceDragActive && dragReferenceTarget === "competitor"} onPaste={addReferencesFromClipboard} onUpload={(target) => { setUploadTarget(target); fileInputRef.current?.click(); }} onDrop={addReferences} onDragState={(active, target) => { setDragReferenceTarget(target); setIsReferenceDragActive(active); }} onRemove={(id) => setCompetitorReferences((value) => value.filter((item) => item.id !== id))} />
+                                        <CompetitorReferenceBox title="我的商品图" description="最终成品的商品主体只来自这里" target="product" items={productReferences} active={isReferenceDragActive && dragReferenceTarget === "product"} onPaste={addReferencesFromClipboard} onUpload={(target) => { setUploadTarget(target); fileInputRef.current?.click(); }} onDrop={addReferences} onDragState={(active, target) => { setDragReferenceTarget(target); setIsReferenceDragActive(active); }} onRemove={(id) => setProductReferences((value) => value.filter((item) => item.id !== id))} />
+                                    </div>
+                                )}
                             </div>
 
                             <div className="flex items-center justify-between rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 text-sm dark:border-stone-800 dark:bg-stone-900 sm:hidden">
                                 <span className="truncate text-stone-500 dark:text-stone-400">
-                                    {modelOptionLabel(effectiveConfig, model)} · {effectiveConfig.size} · {effectiveConfig.quality}
+                                    {referenceMode === "detail" ? `${modelOptionLabel(effectiveConfig, model)} · 固定750px成品宽度 / ${detailColumns}列连贯总览 · ${effectiveConfig.size}` : `${modelOptionLabel(effectiveConfig, model)} · ${effectiveConfig.size} · ${effectiveConfig.quality}`}
                                 </span>
                                 <Button size="small" type="text" icon={<SlidersHorizontal className="size-4" />} onClick={() => setSettingsOpen(true)}>
                                     调整
@@ -499,13 +872,13 @@ export default function ImagePage() {
                             </div>
 
                             <div className="hidden gap-4 sm:grid sm:grid-cols-2">
-                                <GenerationSettings config={effectiveConfig} model={model} updateConfig={updateConfig} openConfigDialog={openConfigDialog} />
+                                <GenerationSettings config={effectiveConfig} model={model} mode={referenceMode} detailColumns={detailColumns} onDetailColumnsChange={setDetailColumns} updateConfig={updateConfig} openConfigDialog={openConfigDialog} />
                             </div>
                         </div>
 
                         <div className="mt-auto pt-6">
                             <Button type="primary" size="large" block icon={<Sparkles className="size-4" />} loading={running} disabled={!canGenerate || running} onClick={() => void generate()}>
-                                开始生成
+                                {generateButtonLabel}
                             </Button>
                         </div>
                     </div>
@@ -515,17 +888,19 @@ export default function ImagePage() {
                             <div>
                                 <h2 className="text-xl font-semibold">生成结果</h2>
                             </div>
-                            {running ? <Tag className="m-0 px-2 py-1">等待 {formatDuration(elapsedMs)}</Tag> : null}
+                            {running ? <Tag className="m-0 px-2 py-1">{generationStageLabel} · {formatDuration(elapsedMs)}</Tag> : null}
                         </div>
                         {results.length ? (
-                            <div className="grid gap-4 sm:grid-cols-2 2xl:grid-cols-3">
+                            <div className={referenceMode === "detail" ? "space-y-5" : "grid gap-4 sm:grid-cols-2 2xl:grid-cols-3"}>
                                 {results.map((result, index) =>
                                     result.status === "success" && result.image ? (
-                                        <ResultImageCard key={result.id} image={result.image} index={index} onEdit={addResultToReferences} onDownload={downloadImage} onSaveAsset={saveResultToAssets} />
+                                        referenceMode === "detail" ? <DetailMasterCard key={result.id} image={result.image} onDownload={downloadImage} /> : <ResultImageCard key={result.id} image={result.image} index={index} onEdit={addResultToReferences} onDownload={downloadImage} onSaveAsset={saveResultToAssets} />
+                                    ) : result.status === "recovering" ? (
+                                        <RecoveredImageCard key={result.id} detail={result.error} />
                                     ) : result.status === "failed" ? (
                                         <FailedImageCard key={result.id} error={result.error || "生成失败"} onRetry={() => retryResult(index)} />
                                     ) : (
-                                        <PendingImageCard key={result.id} />
+                                        <PendingImageCard key={result.id} label={generationStageLabel} />
                                     ),
                                 )}
                             </div>
@@ -545,7 +920,8 @@ export default function ImagePage() {
                 multiple
                 className="hidden"
                 onChange={(event) => {
-                    void addReferences(event.target.files);
+                    void addReferences(event.target.files, uploadTarget);
+                    setUploadTarget(referenceMode === "competitor" ? "product" : "normal");
                     event.target.value = "";
                 }}
             />
@@ -562,7 +938,7 @@ export default function ImagePage() {
             </Drawer>
             <Drawer title="参数" placement="bottom" size="82vh" open={settingsOpen} onClose={() => setSettingsOpen(false)}>
                 <div className="grid grid-cols-2 gap-3 pb-4">
-                    <GenerationSettings config={effectiveConfig} model={model} updateConfig={updateConfig} openConfigDialog={openConfigDialog} />
+                    <GenerationSettings config={effectiveConfig} model={model} mode={referenceMode} detailColumns={detailColumns} onDetailColumnsChange={setDetailColumns} updateConfig={updateConfig} openConfigDialog={openConfigDialog} />
                 </div>
             </Drawer>
             <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
@@ -574,7 +950,7 @@ export default function ImagePage() {
     );
 }
 
-function GenerationSettings({ config, model, updateConfig, openConfigDialog }: { config: AiConfig; model: string; updateConfig: UpdateAiConfig; openConfigDialog: (shouldPromptContinue?: boolean) => void }) {
+function GenerationSettings({ config, model, mode, detailColumns, onDetailColumnsChange, updateConfig, openConfigDialog }: { config: AiConfig; model: string; mode: ReferenceMode; detailColumns: DetailColumnCount; onDetailColumnsChange: (value: DetailColumnCount) => void; updateConfig: UpdateAiConfig; openConfigDialog: (shouldPromptContinue?: boolean) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
 
     return (
@@ -583,10 +959,49 @@ function GenerationSettings({ config, model, updateConfig, openConfigDialog }: {
                 <span className="mb-1.5 block text-sm font-semibold sm:mb-2 sm:text-base">模型</span>
                 <ModelPicker config={config} value={model} onChange={(value) => updateConfig("imageModel", value)} capability="image" fullWidth onMissingConfig={() => openConfigDialog(false)} />
             </label>
-            <div className="col-span-2">
-                <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" maxCount={10} />
-            </div>
+            {mode === "detail" ? (
+                <div className="col-span-2 space-y-4">
+                    <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-3 dark:border-stone-800 dark:bg-stone-900">
+                        <div className="text-sm font-semibold">详情图总览规格</div>
+                        <div className="mt-1 text-xs leading-5 text-stone-500 dark:text-stone-400">整套模块按连续购买叙事生成，成品宽度统一固定为 750px，仅允许高度变化。总览中的每列宽度完全一致，模块按首屏、卖点、证据、场景和品质收尾依次衔接。</div>
+                        <div className="mt-3">
+                            <div className="mb-2 text-xs font-medium text-stone-600 dark:text-stone-300">总览列数</div>
+                            <div className="grid grid-cols-3 gap-2">
+                                {([3, 4, 5] as DetailColumnCount[]).map((columns) => (
+                                    <button key={columns} type="button" className="h-9 rounded-lg border text-sm transition hover:opacity-80" style={{ background: detailColumns === columns ? theme.toolbar.activeBg : "transparent", borderColor: detailColumns === columns ? theme.node.activeStroke : theme.node.stroke, color: theme.node.text }} onClick={() => onDetailColumnsChange(columns)}>
+                                        {columns} 列{columns === 4 ? " · 推荐" : ""}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                    <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" maxCount={1} showQuality={false} showBackground={false} showCount={false} />
+                </div>
+            ) : (
+                <div className="col-span-2">
+                    <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" maxCount={10} />
+                </div>
+            )}
         </>
+    );
+}
+
+function DetailMasterCard({ image, onDownload }: { image: GeneratedImage; onDownload: (image: GeneratedImage, index: number) => void }) {
+    return (
+        <div className="overflow-hidden rounded-lg border border-stone-200 bg-background dark:border-stone-800">
+            <div className="grid gap-4 p-4 md:grid-cols-[minmax(0,1fr)_220px]">
+                <Image src={image.dataUrl} alt="详情图总览母图" className="max-h-[720px] w-full object-contain" />
+                <div className="flex flex-col justify-between gap-5">
+                    <div>
+                        <Tag color="gold" className="m-0">固定宽度 · 连贯详情模块</Tag>
+                        <div className="mt-3 text-base font-semibold">整套详情视觉初稿</div>
+                        <div className="mt-2 text-sm leading-6 text-stone-500 dark:text-stone-400">所有模块以 750px 固定宽度规划，通过不同高度形成层级；商品、配色、文案语气和内容顺序保持连贯，后续可独立分割和高清导出。</div>
+                        <div className="mt-3 text-xs text-stone-500 dark:text-stone-400">{image.width}×{image.height} · {formatBytes(image.bytes)} · {formatDuration(image.durationMs)}</div>
+                    </div>
+                    <Button block icon={<Download className="size-4" />} onClick={() => onDownload(image, 0)}>下载总览大图</Button>
+                </div>
+            </div>
+        </div>
     );
 }
 
@@ -636,7 +1051,7 @@ function ResultImageCard({
     );
 }
 
-function PendingImageCard() {
+function PendingImageCard({ label = "正在生成图片" }: { label?: string }) {
     return (
         <div className="relative aspect-square overflow-hidden rounded-lg border border-dashed border-stone-300 bg-stone-50 dark:border-stone-700 dark:bg-stone-900">
             <div
@@ -648,7 +1063,7 @@ function PendingImageCard() {
             />
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm text-stone-500 dark:text-stone-400">
                 <LoaderCircle className="size-6 animate-spin" />
-                <span>生成中</span>
+                <span>{label}</span>
             </div>
         </div>
     );
@@ -745,7 +1160,10 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
                 <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-2">
                     <Checkbox className="mt-0.5" checked={selected} onClick={(event) => event.stopPropagation()} onChange={(event) => onSelectedChange(event.target.checked)} />
                     <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold leading-5">{log.title}</div>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                            <div className="truncate text-sm font-semibold leading-5">{log.title}</div>
+                            {log.referenceMode === "competitor" ? <Tag className="m-0 shrink-0 px-1.5 text-[10px]" color="purple">竞品复刻</Tag> : log.referenceMode === "detail" ? <Tag className="m-0 shrink-0 px-1.5 text-[10px]" color="gold">详情图</Tag> : null}
+                        </div>
                         {thumbnails.length ? (
                             <div className="mt-2 flex gap-1 overflow-hidden">
                                 {thumbnails.map((image, index) => (
@@ -802,6 +1220,18 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
             dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl),
         })),
     );
+    const competitorReferences = await Promise.all(
+        (log.competitorReferences || []).map(async (item) => ({
+            ...item,
+            dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl),
+        })),
+    );
+    const productReferences = await Promise.all(
+        (log.productReferences || []).map(async (item) => ({
+            ...item,
+            dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl),
+        })),
+    );
     const images = await Promise.all(
         (log.images || []).map(async (item) => ({
             ...item,
@@ -818,6 +1248,9 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
         model: log.model || config.imageModel || "",
         config,
         references,
+        referenceMode: log.referenceMode,
+        competitorReferences,
+        productReferences,
         durationMs: log.durationMs || 0,
         successCount: log.successCount ?? log.imageCount ?? 0,
         failCount: log.failCount || 0,
@@ -834,6 +1267,8 @@ function serializeLog(log: GenerationLog): GenerationLog {
     return {
         ...log,
         references: log.references.map((item) => ({ ...item, dataUrl: item.storageKey ? "" : item.dataUrl })),
+        competitorReferences: log.competitorReferences?.map((item) => ({ ...item, dataUrl: item.storageKey ? "" : item.dataUrl })),
+        productReferences: log.productReferences?.map((item) => ({ ...item, dataUrl: item.storageKey ? "" : item.dataUrl })),
         images: log.images.map((image) => ({ ...image, dataUrl: image.storageKey ? "" : image.dataUrl })),
         thumbnails: [],
     };
@@ -857,6 +1292,89 @@ function moveListItem<T>(items: T[], index: number, offset: number) {
     return next;
 }
 
+function RecoveredImageCard({ detail }: { detail?: string }) {
+    return (
+        <div className="overflow-hidden rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/20">
+            <div className="flex aspect-square flex-col items-center justify-center gap-3 p-5 text-center">
+                <div className="text-sm font-medium text-amber-700 dark:text-amber-300">结果待恢复</div>
+                <Typography.Paragraph ellipsis={{ rows: 4 }} className="!mb-0 !text-xs !text-amber-700 dark:!text-amber-300">
+                    {detail || "图片已生成并完成计费，但页面暂未取得结果。"}
+                </Typography.Paragraph>
+            </div>
+        </div>
+    );
+}
+
+function CompetitorReferenceBox({
+    title,
+    description,
+    target,
+    items,
+    active,
+    onPaste,
+    onUpload,
+    onDrop,
+    onDragState,
+    onRemove,
+}: {
+    title: string;
+    description: string;
+    target: Extract<ReferenceTarget, "competitor" | "product">;
+    items: ReferenceImage[];
+    active: boolean;
+    onPaste: (target: ReferenceTarget) => void;
+    onUpload: (target: ReferenceTarget) => void;
+    onDrop: (files: FileList | null, target: ReferenceTarget) => void;
+    onDragState: (active: boolean, target: ReferenceTarget) => void;
+    onRemove: (id: string) => void;
+}) {
+    return (
+        <div
+            className={`rounded-lg border border-dashed p-3 transition-colors ${active ? "border-stone-900 bg-stone-100/80 dark:border-stone-100 dark:bg-stone-900/80" : "border-stone-300 dark:border-stone-700"}`}
+            onDragEnter={(event) => {
+                event.preventDefault();
+                if (event.dataTransfer.types.includes("Files")) onDragState(true, target);
+            }}
+            onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "copy";
+            }}
+            onDragLeave={(event) => {
+                event.preventDefault();
+                onDragState(false, target);
+            }}
+            onDrop={(event) => {
+                event.preventDefault();
+                onDragState(false, target);
+                onDrop(event.dataTransfer.files, target);
+            }}
+        >
+            <div className="mb-2 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                    <div className="font-medium">{title}</div>
+                    <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">{description}</div>
+                </div>
+                <div className="flex shrink-0 gap-1">
+                    <Button size="small" type="text" icon={<ClipboardPaste className="size-3.5" />} onClick={() => onPaste(target)} />
+                    <Button size="small" type="text" icon={<Upload className="size-3.5" />} onClick={() => onUpload(target)} />
+                </div>
+            </div>
+            <div className="hover-scrollbar flex min-h-20 gap-2 overflow-x-auto">
+                {items.map((item, index) => (
+                    <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md border border-stone-200 dark:border-stone-800">
+                        <img src={item.dataUrl} alt={item.name} className="size-full object-cover" />
+                        <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">{index + 1}</span>
+                        <button type="button" className="absolute right-1 top-1 hidden size-6 items-center justify-center rounded bg-black/60 text-white group-hover:flex" onClick={() => onRemove(item.id)} aria-label="移除参考图">
+                            <Trash2 className="size-3.5" />
+                        </button>
+                    </div>
+                ))}
+                {!items.length ? <div className="flex min-w-full items-center justify-center text-sm text-stone-500">{active ? "松开即可添加图片" : "拖入图片，或点击右上角上传"}</div> : null}
+            </div>
+        </div>
+    );
+}
+
 function ReferenceOrderButtons({ index, total, onMove }: { index: number; total: number; onMove: (offset: number) => void }) {
     if (total <= 1) return null;
     return (
@@ -872,6 +1390,9 @@ function buildLog({
     model,
     config,
     references,
+    referenceMode,
+    competitorReferences,
+    productReferences,
     durationMs,
     successCount,
     failCount,
@@ -882,6 +1403,9 @@ function buildLog({
     model: string;
     config: GenerationLogConfig;
     references: ReferenceImage[];
+    referenceMode?: ReferenceMode;
+    competitorReferences?: ReferenceImage[];
+    productReferences?: ReferenceImage[];
     durationMs: number;
     successCount: number;
     failCount: number;
@@ -904,6 +1428,9 @@ function buildLog({
         model,
         config: logConfig,
         references,
+        referenceMode,
+        competitorReferences,
+        productReferences,
         durationMs,
         successCount,
         failCount,

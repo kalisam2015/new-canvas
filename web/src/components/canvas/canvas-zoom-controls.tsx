@@ -34,8 +34,8 @@ export function CanvasZoomControls({ scale, onScaleChange, onReset, isMiniMapOpe
                         aria-label={isMiniMapOpen ? "关闭小地图" : "打开小地图"}
                     />
                 </Tooltip>
-                <Tooltip title="重置视图">
-                    <Button type="text" className="!h-8 !w-8 !min-w-8 !p-0" style={{ color: theme.toolbar.item }} icon={<Focus className="size-4" />} onClick={onReset} aria-label="重置视图" />
+                <Tooltip title="恢复 100%，再次点击归位">
+                    <Button type="text" className="!h-8 !w-8 !min-w-8 !p-0" style={{ color: theme.toolbar.item }} icon={<Focus className="size-4" />} onClick={onReset} aria-label="恢复 100%，再次点击归位" />
                 </Tooltip>
                 <Tooltip title="放大/缩小画布">
                     <input
